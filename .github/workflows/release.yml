@@ -7,13 +7,9 @@ name: release
 # defaults to a dry run; even with dry_run=false a run from any branch other
 # than the default branch never publishes.
 
-# TEMPORARY: the ci/release-automation push trigger below exists only because
-# GitHub offers workflow_dispatch for a workflow file that is on the default
-# branch. Until this is merged, a push to that branch runs the dry run (it never
-# publishes: publishing requires the default branch). Remove it after review.
 on:
   push:
-    branches: [main, ci/release-automation]
+    branches: [main]
   workflow_dispatch:
     inputs:
       dry_run:
