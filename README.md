@@ -2,6 +2,8 @@
 
 This module exposes LUN 0 of an Intel Mac in Thunderbolt Target Disk Mode as a Linux block device. The device name follows the Thunderbolt service and can change when you use another port. For example, service `1-1.0` appears as `/dev/tdm-1-1.0`.
 
+It supports Thunderbolt Target Disk Mode only. The driver binds to a Thunderbolt service and has no USB code path.
+
 ## Install
 
 The Omarchy Intel Mac base packages include the driver as `targetdm-dkms`. With that package and headers for your running kernel installed, load it with:
@@ -73,6 +75,8 @@ System suspend flushes writable targets and drains block I/O before logging out.
 The wire reference is `AppleThunderboltUTDM` 3.0.7 from Catalina 10.15.7 recovery. The original implementation used build 19H15. The queued transport was cross-checked against build 19H2, whose kext executable has SHA-256 `1f3912a19cd217f3a755b62193f1f79975f8b789c498f873408fc3f2de7b8c99`. The Linux module builds without the Apple executable.
 
 ## Hardware verification
+
+Every measurement and checksum count in this section is the author's own, taken on one Linux host and one Mac. Nobody else has reproduced them.
 
 On an x86-64 Linux 7.3.5 T2 host and a Mac reporting one 10 Gb/s lane per direction, the driver matched 384 concurrent direct reads against SHA-256 checksums from the previous 4 KiB driver. Tests covered request sizes from 512 bytes to 1 MiB. The updated driver also wrote and fsynced a 64 MiB plus 512-byte file to the target's EFI volume. The file matched its checksum after unmount and reattach, and was removed.
 
