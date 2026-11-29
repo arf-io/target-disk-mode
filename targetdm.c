@@ -5,15 +5,24 @@
 #include <linux/module.h>
 #include <linux/thunderbolt.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 static bool writable;
 module_param(writable, bool, 0444);
 MODULE_PARM_DESC(writable, "Allow writes to attached disks");
 
+#define TDM_DATA_FRAMES 256
+#define TDM_QUEUE_DEPTH 8
+#define TDM_TIMEOUT (10 * HZ)
+#define TDM_CAP_FRAME_4K BIT(1)
+#define TDM_INITIATOR_CAPS (BIT(0) | TDM_CAP_FRAME_4K)
+#define TDM_FRAME_2K 2048
+
 enum tdm_op {
-	TDM_LOGOUT = 2, TDM_STATUS = 4,
+	TDM_LOGIN = 0, TDM_LOGIN_REPLY = 1, TDM_LOGOUT = 2, TDM_RESET = 3,
+	TDM_STATUS = 4,
 	TDM_ALLOCATE = 5, TDM_CONFIRM = 6, TDM_NEW_LOGIN = 10,
-	TDM_NEW_LOGIN_REPLY = 11,
+	TDM_MGMT_ACK = 9, TDM_NEW_LOGIN_REPLY = 11,
 };
 
 struct tdm_control {
@@ -36,12 +45,16 @@ static int exchange(struct tb_service *svc, u32 id, u32 op, u32 hop,
 		.op = op, .id = id,
 	};
 	size_t bytes = offsetof(struct tdm_control, args);
+	unsigned int words;
 	int ret;
 
 	if (op == TDM_NEW_LOGIN) {
 		req.args[1] = hop;
-		req.args[2] = 3;
+		req.args[2] = TDM_INITIATOR_CAPS;
 		bytes = sizeof(req);
+	} else if (op == TDM_LOGIN) {
+		req.args[1] = hop;
+		bytes += 2 * sizeof(u32);
 	} else if (op == TDM_ALLOCATE) {
 		req.args[2] = hop;
 		bytes += 3 * sizeof(u32);
@@ -57,34 +70,82 @@ static int exchange(struct tb_service *svc, u32 id, u32 op, u32 hop,
 	dev_info(&svc->dev, "control %u -> %u, id %u, length %#x, args %u %u %u\n",
 		 op, reply->op, reply->id, reply->length, reply->args[0], reply->args[1],
 		 reply->args[2]);
+	words = reply->length & 0x3f;
 	if (reply->id != id || !uuid_equal(&reply->protocol, &utdm_uuid) ||
 	    !uuid_equal(&reply->initiator, &req.initiator) ||
 	    !uuid_equal(&reply->target, &req.target) ||
-	    (reply->length & 0x3f) < (op == TDM_LOGOUT ? 15 : 17))
+	    words > sizeof(*reply) / sizeof(u32) - 3)
 		return -EPROTO;
-	return 0;
+	switch (reply->op) {
+	case TDM_MGMT_ACK:
+		return words >= 14 ? 0 : -EPROTO;
+	case TDM_STATUS:
+		return words >= 15 ? 0 : -EPROTO;
+	case TDM_LOGIN_REPLY:
+		return words >= 16 ? 0 : -EPROTO;
+	case TDM_NEW_LOGIN_REPLY:
+	case TDM_CONFIRM:
+		return words >= 17 ? 0 : -EPROTO;
+	default:
+		return -EPROTO;
+	}
 }
 
 enum channel_id { COMMAND, RESPONSE, DATA_OUT, DATA_IN, CHANNELS };
 
+struct channel;
+struct tdm_io;
+struct session;
+
+struct tdm_frame {
+	struct ring_frame frame;
+	struct channel *channel;
+	struct tdm_io *io;
+	void *buf;
+	dma_addr_t coherent_dma;
+	size_t mapped;
+};
+
 struct channel {
 	struct tb_ring *ring;
-	struct ring_frame frame;
+	struct session *session;
+	struct tdm_frame *frames;
+	unsigned int depth;
 	struct completion done;
-	void *buf;
 	int hop;
-	bool canceled;
+	bool canceled, started;
 };
 
 struct session {
 	struct tb_service *svc;
 	struct channel chan[CHANNELS];
 	bool login, routed[2];
-	struct mutex io;
-	bool failed;
+	spinlock_t lock;
+	struct workqueue_struct *wq;
+	struct work_struct work;
+	struct list_head pending, ready, active;
+	struct tdm_io *by_tag[TDM_QUEUE_DEPTH];
+	bool failed, flush_active, reset_required;
+	unsigned int frame_size;
 	u32 block_size;
 	struct blk_mq_tag_set tags;
 	struct gendisk *disk;
+};
+
+enum tdm_io_event {
+	TDM_COMMAND_DONE = BIT(0),
+	TDM_DATA_DONE = BIT(1),
+	TDM_STATUS_DONE = BIT(2),
+};
+
+struct tdm_io {
+	struct list_head node;
+	struct request *rq;
+	u32 tag;
+	unsigned int frames;
+	u8 done;
+	blk_status_t status;
+	enum channel_id dir;
 };
 
 struct wire_cmd {
@@ -106,7 +167,7 @@ static_assert(sizeof(struct wire_status) == 36);
 
 static void frame_done(struct tb_ring *ring, struct ring_frame *frame, bool canceled)
 {
-	struct channel *c = container_of(frame, struct channel, frame);
+	struct channel *c = container_of(frame, struct tdm_frame, frame)->channel;
 	c->canceled = canceled;
 	complete(&c->done);
 }
@@ -116,53 +177,108 @@ static int open_channel(struct session *s, int i, int hop)
 	struct channel *c = &s->chan[i];
 	struct tb_xdomain *xd = tb_service_parent(s->svc);
 	bool tx = i == COMMAND || i == DATA_OUT;
+	unsigned int n;
 
 	c->hop = tx ? tb_xdomain_alloc_out_hopid(xd, hop) : tb_xdomain_alloc_in_hopid(xd, hop);
 	if (c->hop < 0)
 		return c->hop;
 	if (hop >= 0 && c->hop != hop)
 		return -EBUSY;
-	c->ring = tx ? tb_ring_alloc_tx(xd->tb->nhi, -1, 8, RING_FLAG_FRAME) :
-		tb_ring_alloc_rx(xd->tb->nhi, -1, 8, RING_FLAG_FRAME, 0, BIT(1), BIT(2), NULL, NULL);
+	c->session = s;
+	c->depth = i >= DATA_OUT ? TDM_QUEUE_DEPTH * TDM_DATA_FRAMES : TDM_QUEUE_DEPTH;
+	c->frames = kcalloc(c->depth, sizeof(*c->frames), GFP_KERNEL);
+	if (!c->frames)
+		return -ENOMEM;
+	c->ring = tx ? tb_ring_alloc_tx(xd->tb->nhi, -1, max(8U, c->depth + 1),
+				       RING_FLAG_FRAME) :
+		tb_ring_alloc_rx(xd->tb->nhi, -1, max(8U, c->depth + 1),
+				 RING_FLAG_FRAME, 0, BIT(1), BIT(2), NULL, NULL);
 	if (!c->ring)
 		return -ENOMEM;
 	init_completion(&c->done);
-	c->frame.callback = frame_done;
-	c->buf = dma_alloc_coherent(tb_ring_dma_device(c->ring), TB_MAX_FRAME_SIZE,
-				    &c->frame.buffer_phy, GFP_KERNEL);
-	if (!c->buf)
-		return -ENOMEM;
+	for (n = 0; n < c->depth; n++) {
+		struct tdm_frame *slot = &c->frames[n];
+
+		slot->buf = dma_alloc_coherent(tb_ring_dma_device(c->ring),
+					      TB_MAX_FRAME_SIZE,
+					      &slot->coherent_dma, GFP_KERNEL);
+		if (!slot->buf)
+			return -ENOMEM;
+		slot->frame.buffer_phy = slot->coherent_dma;
+		slot->channel = c;
+	}
 	tb_ring_start(c->ring);
+	c->started = true;
 	return 0;
 }
 
-static int post(struct channel *c, size_t bytes)
+/*
+ * The ring completes descriptors in order. Only the final descriptor needs
+ * to wake the caller. All of the preceding RX descriptors are then available
+ * for length and error checks.
+ */
+static int enqueue(struct channel *c, struct tdm_frame *slots, size_t bytes,
+		   unsigned int count, ring_cb callback)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++) {
+		struct ring_frame *frame = &slots[i].frame;
+		size_t length = min_t(size_t, bytes, c->session->frame_size);
+		int ret;
+
+		frame->callback = i == count - 1 ? callback : NULL;
+		frame->flags = 0;
+		frame->size = length % TB_MAX_FRAME_SIZE;
+		frame->sof = 1;
+		frame->eof = 2;
+		ret = c->ring->is_tx ? tb_ring_tx(c->ring, frame) : tb_ring_rx(c->ring, frame);
+		if (ret)
+			return ret;
+		bytes -= length;
+	}
+	return 0;
+}
+
+static int post(struct channel *c, size_t bytes, unsigned int count)
 {
 	reinit_completion(&c->done);
 	c->canceled = false;
-	c->frame.flags = 0;
-	c->frame.size = bytes % TB_MAX_FRAME_SIZE;
-	c->frame.sof = 1;
-	c->frame.eof = 2;
-	return c->ring->is_tx ? tb_ring_tx(c->ring, &c->frame) : tb_ring_rx(c->ring, &c->frame);
+	return enqueue(c, c->frames, bytes, count, frame_done);
 }
 
-static int wait_frame(struct session *s, int i)
+static int check_frames(struct session *s, enum channel_id id,
+			struct tdm_frame *slots, unsigned int count, size_t bytes)
+{
+	unsigned int n;
+
+	for (n = 0; n < count; n++) {
+		const struct ring_frame *frame = &slots[n].frame;
+		size_t length = min_t(size_t, bytes, s->frame_size);
+
+		if (frame->flags & (RING_DESC_CRC_ERROR | RING_DESC_BUFFER_OVERRUN) ||
+		    frame->eof != 2 || (length && tb_ring_frame_size(frame) != length)) {
+			dev_err(&s->svc->dev,
+				"channel %d frame %u flags %x sof %u eof %u size %u expected %zu\n",
+				id, n, frame->flags, frame->sof, frame->eof, frame->size, length);
+			return -EIO;
+		}
+		bytes -= length;
+	}
+	return 0;
+}
+
+static int wait_frames(struct session *s, int i, unsigned int count, size_t bytes)
 {
 	struct channel *c = &s->chan[i];
 
-	if (!wait_for_completion_timeout(&c->done, msecs_to_jiffies(4000))) {
+	if (!wait_for_completion_timeout(&c->done, TDM_TIMEOUT)) {
 		dev_err(&s->svc->dev, "timeout on channel %d\n", i);
 		return -ETIMEDOUT;
 	}
-	if (c->canceled || (!c->ring->is_tx &&
-	    ((c->frame.flags & (RING_DESC_CRC_ERROR | RING_DESC_BUFFER_OVERRUN)) ||
-	     c->frame.eof != 2))) {
-		dev_err(&s->svc->dev, "channel %d canceled %d flags %x sof %u eof %u size %u\n",
-			i, c->canceled, c->frame.flags, c->frame.sof, c->frame.eof, c->frame.size);
+	if (c->canceled)
 		return -EIO;
-	}
-	return 0;
+	return c->ring->is_tx ? 0 : check_frames(s, i, c->frames, count, bytes);
 }
 
 static int route(struct session *s, int pair, bool enable)
@@ -180,27 +296,55 @@ static int route(struct session *s, int pair, bool enable)
 	return ret;
 }
 
+static void stop_rings(struct session *s)
+{
+	int i;
+
+	for (i = 0; i < CHANNELS; i++) {
+		struct channel *c = &s->chan[i];
+
+		if (c->started) {
+			tb_ring_stop(c->ring);
+			c->started = false;
+		}
+	}
+}
+
 static void close_session(struct session *s)
 {
 	struct tb_xdomain *xd = tb_service_parent(s->svc);
 	struct tdm_control reply;
 	int i;
 
-	if (s->login && !xd->is_unplugged)
-		exchange(s->svc, 4, TDM_LOGOUT, 0, &reply);
+	if (s->login && !xd->is_unplugged) {
+		int ret;
+
+		if (s->reset_required) {
+			ret = exchange(s->svc, 3, TDM_RESET, 0, &reply);
+			if (!ret && reply.op != TDM_MGMT_ACK &&
+			    (reply.op != TDM_STATUS || reply.args[0]))
+				dev_warn(&s->svc->dev, "target rejected reset\n");
+		}
+		ret = exchange(s->svc, 4, TDM_LOGOUT, 0, &reply);
+		if (!ret && (reply.op != TDM_STATUS || reply.args[0]))
+			dev_warn(&s->svc->dev, "target rejected logout\n");
+	}
 	for (i = 1; i >= 0; i--)
 		if (s->routed[i])
 			route(s, i, false);
+	stop_rings(s);
 	for (i = 0; i < CHANNELS; i++) {
 		struct channel *c = &s->chan[i];
+		unsigned int n;
 
-		if (c->buf) {
-			tb_ring_stop(c->ring);
-			dma_free_coherent(tb_ring_dma_device(c->ring), TB_MAX_FRAME_SIZE,
-					  c->buf, c->frame.buffer_phy);
-		}
-		if (c->ring)
+		if (c->ring) {
+			for (n = 0; n < c->depth && c->frames[n].buf; n++)
+				dma_free_coherent(tb_ring_dma_device(c->ring),
+						  TB_MAX_FRAME_SIZE, c->frames[n].buf,
+						  c->frames[n].coherent_dma);
 			tb_ring_free(c->ring);
+		}
+		kfree(c->frames);
 		if (c->hop < 0)
 			continue;
 		if (i == COMMAND || i == DATA_OUT)
@@ -220,14 +364,18 @@ static int open_session(struct session *s)
 	ret = open_channel(s, COMMAND, -1);
 	if (ret)
 		return ret;
-	ret = exchange(s->svc, 1, TDM_NEW_LOGIN, s->chan[COMMAND].hop, &reply);
+	ret = exchange(s->svc, 1, s->svc->prtcrevs ? TDM_NEW_LOGIN : TDM_LOGIN,
+		       s->chan[COMMAND].hop, &reply);
 	if (ret)
 		return ret;
-	if (reply.op != TDM_NEW_LOGIN_REPLY || reply.args[0])
+	if ((reply.op != TDM_NEW_LOGIN_REPLY && reply.op != TDM_LOGIN_REPLY) ||
+	    reply.args[0])
 		return -EPROTO;
 	s->login = true;
-	if (!(reply.args[2] & 2) || reply.args[1] > INT_MAX)
-		return -EOPNOTSUPP;
+	if (reply.args[1] > INT_MAX)
+		return -EPROTO;
+	s->frame_size = reply.op == TDM_NEW_LOGIN_REPLY &&
+			(reply.args[2] & TDM_CAP_FRAME_4K) ? TB_MAX_FRAME_SIZE : TDM_FRAME_2K;
 	ret = open_channel(s, RESPONSE, reply.args[1]);
 	if (ret)
 		return ret;
@@ -251,22 +399,23 @@ static int open_session(struct session *s)
 
 static int reset_agent(struct session *s)
 {
-	struct wire_cmd *cmd = s->chan[COMMAND].buf;
+	struct wire_cmd *cmd = s->chan[COMMAND].frames[0].buf;
 	int ret;
 
 	cmd->protocol = utdm_uuid;
 	cmd->type = cpu_to_le32(2);
-	ret = post(&s->chan[COMMAND], 20);
+	ret = post(&s->chan[COMMAND], 20, 1);
 	if (ret)
 		return ret;
-	return wait_frame(s, COMMAND);
+	return wait_frames(s, COMMAND, 1, 0);
 }
 
 static int scsi_command(struct session *s, const u8 cdb[16], int dir, size_t bytes)
 {
-	struct wire_cmd *cmd = s->chan[COMMAND].buf;
+	struct wire_cmd *cmd = s->chan[COMMAND].frames[0].buf;
 	struct channel *response = &s->chan[RESPONSE];
-	struct wire_status *status = response->buf;
+	struct wire_status *status = response->frames[0].buf;
+	unsigned int count = DIV_ROUND_UP(bytes, s->frame_size);
 	int ret;
 
 	memset(cmd, 0, sizeof(*cmd));
@@ -276,122 +425,425 @@ static int scsi_command(struct session *s, const u8 cdb[16], int dir, size_t byt
 	if (bytes)
 		cmd->hop = cpu_to_le32(s->chan[dir].hop);
 	memcpy(cmd->cdb, cdb, sizeof(cmd->cdb));
-	ret = post(response, 0);
+	ret = post(response, 0, 1);
 	if (ret)
 		return ret;
 	if (bytes && dir == DATA_IN) {
-		ret = post(&s->chan[DATA_IN], 0);
+		ret = post(&s->chan[DATA_IN], 0, count);
 		if (ret)
 			return ret;
 	}
-	ret = post(&s->chan[COMMAND], sizeof(*cmd));
+	ret = post(&s->chan[COMMAND], sizeof(*cmd), 1);
 	if (ret)
 		return ret;
-	ret = wait_frame(s, COMMAND);
+	ret = wait_frames(s, COMMAND, 1, 0);
 	if (ret)
 		return ret;
 	if (bytes && dir == DATA_OUT) {
-		ret = post(&s->chan[dir], bytes);
+		ret = post(&s->chan[dir], bytes, count);
 		if (ret)
 			return ret;
-		ret = wait_frame(s, dir);
+		ret = wait_frames(s, dir, count, bytes);
 		if (ret)
 			return ret;
 	}
-	ret = wait_frame(s, RESPONSE);
+	ret = wait_frames(s, RESPONSE, 1, 0);
 	if (ret)
 		return ret;
-	if (tb_ring_frame_size(&response->frame) < sizeof(*status) ||
+	if (tb_ring_frame_size(&response->frames[0].frame) < sizeof(*status) ||
 	    !uuid_equal(&status->protocol, &utdm_uuid) || le32_to_cpu(status->type) != 1 ||
 	    le32_to_cpu(status->tag) != 2 || status->result || status->status) {
 		dev_err(&s->svc->dev, "SCSI %02x status frame: %*ph\n",
-			cdb[0], (int)min_t(size_t, 48, tb_ring_frame_size(&response->frame)), status);
+			cdb[0], (int)min_t(size_t, 48, tb_ring_frame_size(&response->frames[0].frame)), status);
 		return -EIO;
 	}
-	if (bytes && dir == DATA_IN) {
-		ret = wait_frame(s, dir);
-		if (!ret && tb_ring_frame_size(&s->chan[dir].frame) != bytes)
-			ret = -EMSGSIZE;
-	}
-	return ret;
+	if (bytes && dir == DATA_IN)
+		return wait_frames(s, dir, count, bytes);
+	return 0;
 }
 
-static void copy_request(struct request *rq, void *buf, bool to_disk)
+static struct tdm_frame *data_slots(struct session *s, const struct tdm_io *io)
 {
+	return &s->chan[io->dir].frames[io->rq->tag * TDM_DATA_FRAMES];
+}
+
+/*
+ * Each receive descriptor must be backed by a full frame because its size
+ * is reported by the controller after DMA. Use the coherent buffer for
+ * partial frames or frames that span discontiguous block segments.
+ */
+static void transfer_buffers(struct session *s, struct tdm_io *io, bool prepare)
+{
+	struct tdm_frame *slots = data_slots(s, io);
+	struct device *dev = tb_ring_dma_device(s->chan[io->dir].ring);
+	bool write = io->dir == DATA_OUT;
+	unsigned int frame_size = s->frame_size;
 	struct req_iterator iter;
 	struct bio_vec vec;
+	size_t offset = 0;
 
-	rq_for_each_segment(vec, rq, iter) {
-		if (to_disk)
-			memcpy_from_bvec(buf, &vec);
-		else
-			memcpy_to_bvec(&vec, buf);
-		buf += vec.bv_len;
+	rq_for_each_segment(vec, io->rq, iter) {
+		size_t remaining = vec.bv_len;
+
+		while (remaining) {
+			size_t in_frame = offset % frame_size;
+			struct tdm_frame *slot = &slots[offset / frame_size];
+			size_t len = min(remaining, frame_size - in_frame);
+			struct bio_vec part = vec;
+			void *buf = slot->buf + in_frame;
+
+			part.bv_offset += vec.bv_len - remaining;
+			part.bv_len = len;
+			if (prepare && len == TB_MAX_FRAME_SIZE &&
+			    IS_ALIGNED(part.bv_offset, TB_MAX_FRAME_SIZE)) {
+				dma_addr_t dma;
+
+				dma = dma_map_page(dev, part.bv_page, part.bv_offset, len,
+						   write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
+				if (!dma_mapping_error(dev, dma)) {
+					slot->frame.buffer_phy = dma;
+					slot->mapped = len;
+				}
+			}
+			if (!slot->mapped) {
+				if (prepare && write)
+					memcpy_from_bvec(buf, &part);
+				else if (!prepare && !write)
+					memcpy_to_bvec(&part, buf);
+			}
+			remaining -= len;
+			offset += len;
+		}
 	}
 }
 
-/* Limit commands to one DMA frame and one outstanding tag. After an ambiguous
- * completion the session must be torn down before these buffers can be reused. */
-static blk_status_t tdm_request(struct blk_mq_hw_ctx *hctx,
-				const struct blk_mq_queue_data *bd)
+static void unmap_buffers(struct session *s, struct tdm_io *io)
 {
-	struct request *rq = bd->rq;
-	struct session *s = rq->q->queuedata;
-	size_t bytes = blk_rq_bytes(rq);
-	u64 lba = div_u64(blk_rq_pos(rq), s->block_size >> 9);
-	bool write = req_op(rq) == REQ_OP_WRITE;
-	int dir = write ? DATA_OUT : DATA_IN;
-	u8 cdb[16] = {};
-	int ret = -EIO;
+	struct tdm_frame *slots = data_slots(s, io);
+	bool write = io->dir == DATA_OUT;
+	struct device *dev = tb_ring_dma_device(s->chan[io->dir].ring);
+	unsigned int n;
 
-	blk_mq_start_request(rq);
-	mutex_lock(&s->io);
-	if (s->failed || (write && !writable))
-		goto done;
+	for (n = 0; n < io->frames; n++) {
+		struct tdm_frame *slot = &slots[n];
+
+		if (!slot->mapped)
+			continue;
+		dma_unmap_page(dev, slot->frame.buffer_phy, slot->mapped,
+			       write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
+		slot->frame.buffer_phy = slot->coherent_dma;
+		slot->mapped = 0;
+	}
+}
+
+static void stop_io(struct session *s)
+{
+	s->failed = true;
+	queue_work(s->wq, &s->work);
+}
+
+static void fail_session(struct session *s)
+{
+	if (!s->failed)
+		s->reset_required = true;
+	stop_io(s);
+}
+
+static void data_done(struct tb_ring *ring, struct ring_frame *frame, bool canceled)
+{
+	struct tdm_frame *slot = container_of(frame, struct tdm_frame, frame);
+	struct session *s = slot->channel->session;
+	struct tdm_io *io = slot->io;
+	unsigned long flags;
+	int ret = 0;
+
+	if (!canceled && io->dir == DATA_IN)
+		ret = check_frames(s, DATA_IN, data_slots(s, io), io->frames,
+				   blk_rq_bytes(io->rq));
+	spin_lock_irqsave(&s->lock, flags);
+	dev_dbg(&s->svc->dev, "tag %u data complete (%d, %d)\n", io->tag, ret, canceled);
+	if (canceled || ret)
+		fail_session(s);
+	else {
+		io->done |= TDM_DATA_DONE;
+		queue_work(s->wq, &s->work);
+	}
+	spin_unlock_irqrestore(&s->lock, flags);
+}
+
+static int post_data(struct session *s, struct tdm_io *io)
+{
+	struct tdm_frame *slots = data_slots(s, io);
+
+	slots[io->frames - 1].io = io;
+	return enqueue(&s->chan[io->dir], slots, blk_rq_bytes(io->rq),
+		       io->frames, data_done);
+}
+
+static void command_done(struct tb_ring *ring, struct ring_frame *frame, bool canceled)
+{
+	struct tdm_frame *slot = container_of(frame, struct tdm_frame, frame);
+	struct session *s = slot->channel->session;
+	struct tdm_io *io = slot->io;
+	unsigned long flags;
+
+	spin_lock_irqsave(&s->lock, flags);
+	if (canceled || (!s->failed && io->frames && io->dir == DATA_OUT &&
+			 post_data(s, io))) {
+		fail_session(s);
+	} else {
+		io->done |= TDM_COMMAND_DONE;
+		queue_work(s->wq, &s->work);
+	}
+	spin_unlock_irqrestore(&s->lock, flags);
+}
+
+static void status_done(struct tb_ring *ring, struct ring_frame *frame, bool canceled)
+{
+	struct tdm_frame *slot = container_of(frame, struct tdm_frame, frame);
+	struct channel *c = slot->channel;
+	struct session *s = c->session;
+	const struct wire_status *status = slot->buf;
+	unsigned int size = tb_ring_frame_size(frame);
+	u32 tag = le32_to_cpu(status->tag);
+	struct tdm_io *io = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&s->lock, flags);
+	if (s->failed)
+		goto unlock;
+	if (tag >= 2 && tag - 2 < TDM_QUEUE_DEPTH)
+		io = s->by_tag[tag - 2];
+	if (canceled || check_frames(s, RESPONSE, slot, 1, 0) ||
+	    size < sizeof(*status) || !uuid_equal(&status->protocol, &utdm_uuid) ||
+	    le32_to_cpu(status->type) != 1 || status->lun ||
+	    le16_to_cpu(status->sense_length) > size - sizeof(*status) ||
+	    !io || (io->done & TDM_STATUS_DONE)) {
+		dev_err(&s->svc->dev, "invalid SCSI status for tag %u\n", tag);
+		fail_session(s);
+		goto unlock;
+	}
+
+	if (status->result || status->status) {
+		dev_err_ratelimited(&s->svc->dev, "SCSI tag %u result %u status %#x\n",
+				    tag, le32_to_cpu(status->result), status->status);
+		/*
+		 * A failed data command can leave its untagged DMA stream
+		 * short. Stop both directions before retiring later requests.
+		 */
+		if (io->frames || status->result) {
+			fail_session(s);
+			goto unlock;
+		}
+		io->status = BLK_STS_IOERR;
+	}
+
+	io->done |= TDM_STATUS_DONE;
+	dev_dbg(&s->svc->dev, "tag %u status complete\n", tag);
+	if (enqueue(c, slot, 0, 1, status_done))
+		fail_session(s);
+	else
+		queue_work(s->wq, &s->work);
+unlock:
+	spin_unlock_irqrestore(&s->lock, flags);
+}
+
+static bool build_cdb(struct session *s, struct request *rq, u8 cdb[16])
+{
+	size_t bytes = blk_rq_bytes(rq);
+	u32 sectors_per_block = s->block_size >> 9;
+	u64 lba = div_u64(blk_rq_pos(rq), sectors_per_block);
+	u32 blocks = bytes / s->block_size;
+	bool write = req_op(rq) == REQ_OP_WRITE;
 
 	switch (req_op(rq)) {
 	case REQ_OP_FLUSH:
 		cdb[0] = 0x35; /* SYNCHRONIZE CACHE(10) */
-		break;
-	case REQ_OP_READ:
+		return true;
 	case REQ_OP_WRITE:
-		if (!bytes || bytes > TB_MAX_FRAME_SIZE || bytes % s->block_size ||
-		    blk_rq_pos(rq) % (s->block_size >> 9))
-			goto done;
-		if (lba <= U32_MAX && lba + bytes / s->block_size - 1 <= U32_MAX) {
+		if (!writable)
+			return false;
+		fallthrough;
+	case REQ_OP_READ:
+		if (!bytes || bytes > TDM_DATA_FRAMES * s->frame_size ||
+		    bytes % s->block_size || blk_rq_pos(rq) % sectors_per_block)
+			return false;
+		if (lba <= U32_MAX && blocks - 1 <= U32_MAX - lba) {
 			cdb[0] = write ? 0x2a : 0x28;
 			put_unaligned_be32(lba, cdb + 2);
-			put_unaligned_be16(bytes / s->block_size, cdb + 7);
+			put_unaligned_be16(blocks, cdb + 7);
 		} else {
 			cdb[0] = write ? 0x8a : 0x88;
 			put_unaligned_be64(lba, cdb + 2);
-			put_unaligned_be32(bytes / s->block_size, cdb + 10);
+			put_unaligned_be32(blocks, cdb + 10);
 		}
-		if (write)
-			copy_request(rq, s->chan[dir].buf, true);
-		break;
+		return true;
 	default:
-		ret = -EOPNOTSUPP;
-		goto done;
+		return false;
 	}
-	ret = scsi_command(s, cdb, dir, bytes);
-	if (ret)
-		s->failed = true;
-	else if (req_op(rq) == REQ_OP_READ)
-		copy_request(rq, s->chan[dir].buf, false);
-done:
-	mutex_unlock(&s->io);
-	blk_mq_end_request(rq, errno_to_blk_status(ret));
+}
+
+static bool prepare_io(struct session *s, struct tdm_io *io)
+{
+	struct request *rq = io->rq;
+	struct wire_cmd *cmd = s->chan[COMMAND].frames[rq->tag].buf;
+
+	memset(cmd, 0, sizeof(*cmd));
+	if (!build_cdb(s, rq, cmd->cdb))
+		return false;
+	cmd->protocol = utdm_uuid;
+	cmd->tag = cpu_to_le32(io->tag);
+	cmd->length_lo = cpu_to_le32(blk_rq_bytes(rq));
+	if (io->frames) {
+		cmd->hop = cpu_to_le32(s->chan[io->dir].hop);
+		transfer_buffers(s, io, true);
+	}
+	return true;
+}
+
+static void submit_io(struct session *s, struct tdm_io *io)
+{
+	struct request *rq = io->rq;
+	struct channel *c = &s->chan[COMMAND];
+	struct tdm_frame *slot = &c->frames[rq->tag];
+	const struct wire_cmd *cmd = slot->buf;
+
+	list_move_tail(&io->node, &s->active);
+	s->by_tag[rq->tag] = io;
+	s->flush_active = req_op(rq) == REQ_OP_FLUSH;
+	slot->io = io;
+	dev_dbg(&s->svc->dev, "tag %u submit op %02x sector %llu bytes %u\n",
+		io->tag, cmd->cdb[0], (u64)blk_rq_pos(rq), blk_rq_bytes(rq));
+	if ((io->frames && io->dir == DATA_IN && post_data(s, io)) ||
+	    enqueue(c, slot, sizeof(*cmd), 1, command_done))
+		fail_session(s);
+}
+
+/*
+ * The firmware can lose command frames sent before the preceding status.
+ * Prepare DMA for queued requests while the current command is on the wire.
+ * Once its status arrives, the next command can start while Linux finishes
+ * retiring the previous command's descriptors. Flushes fence both stages.
+ */
+static void run_io(struct work_struct *work)
+{
+	struct session *s = container_of(work, struct session, work);
+	struct tdm_io *io, *last;
+	unsigned long flags;
+	bool failed;
+
+	for (;;) {
+		spin_lock_irqsave(&s->lock, flags);
+		failed = s->failed;
+		if (failed && s->chan[COMMAND].started) {
+			spin_unlock_irqrestore(&s->lock, flags);
+			stop_rings(s);
+			continue;
+		}
+
+		io = list_first_entry_or_null(&s->active, struct tdm_io, node);
+		if (io && (failed || io->done == (TDM_COMMAND_DONE | TDM_DATA_DONE |
+						  TDM_STATUS_DONE))) {
+			list_del(&io->node);
+			s->by_tag[io->rq->tag] = NULL;
+			s->flush_active = false;
+			spin_unlock_irqrestore(&s->lock, flags);
+			if (io->frames) {
+				if (!failed && io->dir == DATA_IN)
+					transfer_buffers(s, io, false);
+				unmap_buffers(s, io);
+			}
+			blk_mq_end_request(io->rq, failed ? BLK_STS_IOERR : io->status);
+			continue;
+		}
+
+		io = list_first_entry_or_null(&s->ready, struct tdm_io, node);
+		last = list_last_entry_or_null(&s->active, struct tdm_io, node);
+		if (io && failed) {
+			list_del(&io->node);
+			spin_unlock_irqrestore(&s->lock, flags);
+			if (io->frames)
+				unmap_buffers(s, io);
+			blk_mq_end_request(io->rq, BLK_STS_IOERR);
+			continue;
+		}
+		if (io && !s->flush_active &&
+		    (!last || ((last->done & TDM_STATUS_DONE) &&
+			       req_op(io->rq) != REQ_OP_FLUSH))) {
+			submit_io(s, io);
+			spin_unlock_irqrestore(&s->lock, flags);
+			continue;
+		}
+
+		io = list_first_entry_or_null(&s->pending, struct tdm_io, node);
+		if (!io) {
+			spin_unlock_irqrestore(&s->lock, flags);
+			return;
+		}
+		list_del(&io->node);
+		spin_unlock_irqrestore(&s->lock, flags);
+		if (failed || !prepare_io(s, io))
+			blk_mq_end_request(io->rq, BLK_STS_IOERR);
+		/* The worker is the only reader and writer of the ready list. */
+		else
+			list_add_tail(&io->node, &s->ready);
+	}
+}
+
+static blk_status_t tdm_request(struct blk_mq_hw_ctx *hctx,
+			       const struct blk_mq_queue_data *bd)
+{
+	struct request *rq = bd->rq;
+	struct session *s = rq->q->queuedata;
+	struct tdm_io *io = blk_mq_rq_to_pdu(rq);
+	unsigned long flags;
+
+	spin_lock_irqsave(&s->lock, flags);
+	if (s->failed) {
+		spin_unlock_irqrestore(&s->lock, flags);
+		return BLK_STS_IOERR;
+	}
+	*io = (struct tdm_io) {
+		.rq = rq,
+		.tag = rq->tag + 2,
+		.frames = DIV_ROUND_UP(blk_rq_bytes(rq), s->frame_size),
+		.done = blk_rq_bytes(rq) ? 0 : TDM_DATA_DONE,
+		.dir = req_op(rq) == REQ_OP_WRITE ? DATA_OUT : DATA_IN,
+	};
+	blk_mq_start_request(rq);
+	list_add_tail(&io->node, &s->pending);
+	queue_work(s->wq, &s->work);
+	spin_unlock_irqrestore(&s->lock, flags);
 	return BLK_STS_OK;
 }
 
-static const struct blk_mq_ops tdm_mq_ops = { .queue_rq = tdm_request };
+static enum blk_eh_timer_return tdm_timeout(struct request *rq)
+{
+	struct session *s = rq->q->queuedata;
+	unsigned long flags;
+
+	spin_lock_irqsave(&s->lock, flags);
+	if (!s->failed) {
+		struct tdm_io *io = blk_mq_rq_to_pdu(rq);
+
+		dev_err(&s->svc->dev, "SCSI tag %u timed out (completions %#x)\n",
+			io->tag, io->done);
+		fail_session(s);
+	}
+	spin_unlock_irqrestore(&s->lock, flags);
+	return BLK_EH_RESET_TIMER;
+}
+
+static const struct blk_mq_ops tdm_mq_ops = {
+	.queue_rq = tdm_request,
+	.timeout = tdm_timeout,
+};
 static const struct block_device_operations tdm_disk_ops = { .owner = THIS_MODULE };
 
 static int disk_capacity(struct session *s, u64 *sectors)
 {
 	u8 cdb[16] = { 0x25 }; /* READ CAPACITY(10) */
-	u8 *data = s->chan[DATA_IN].buf;
+	u8 *data = s->chan[DATA_IN].frames[0].buf;
 	u64 last;
 	int ret;
 
@@ -419,17 +871,20 @@ static int disk_capacity(struct session *s, u64 *sectors)
 
 static int tdm_probe(struct tb_service *svc)
 {
-	struct queue_limits lim = { .max_hw_sectors = TB_MAX_FRAME_SIZE >> 9,
-				    .features = BLK_FEAT_WRITE_CACHE };
+	struct queue_limits lim = { .features = BLK_FEAT_WRITE_CACHE };
 	struct session *s;
 	u64 sectors;
-	int ret;
+	int i, ret;
 
 	s = devm_kzalloc(&svc->dev, sizeof(*s), GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
 	s->svc = svc;
-	mutex_init(&s->io);
+	spin_lock_init(&s->lock);
+	INIT_LIST_HEAD(&s->pending);
+	INIT_LIST_HEAD(&s->ready);
+	INIT_LIST_HEAD(&s->active);
+	INIT_WORK(&s->work, run_io);
 	ret = open_session(s);
 	if (ret)
 		goto close;
@@ -440,14 +895,30 @@ static int tdm_probe(struct tb_service *svc)
 	if (ret)
 		goto close;
 
+	s->wq = alloc_ordered_workqueue("targetdm", 0);
+	if (!s->wq) {
+		ret = -ENOMEM;
+		goto close;
+	}
+	for (i = 0; i < TDM_QUEUE_DEPTH; i++) {
+		struct channel *c = &s->chan[RESPONSE];
+
+		ret = enqueue(c, &c->frames[i], 0, 1, status_done);
+		if (ret)
+			goto destroy_workqueue;
+	}
+
 	s->tags.ops = &tdm_mq_ops;
 	s->tags.nr_hw_queues = 1;
-	s->tags.queue_depth = 1;
+	s->tags.queue_depth = TDM_QUEUE_DEPTH;
+	s->tags.cmd_size = sizeof(struct tdm_io);
+	s->tags.timeout = TDM_TIMEOUT;
 	s->tags.numa_node = NUMA_NO_NODE;
-	s->tags.flags = BLK_MQ_F_BLOCKING;
 	ret = blk_mq_alloc_tag_set(&s->tags);
 	if (ret)
-		goto close;
+		goto destroy_workqueue;
+	lim.max_hw_sectors = TDM_DATA_FRAMES * (s->frame_size >> 9);
+	lim.max_segments = TDM_DATA_FRAMES;
 	lim.logical_block_size = lim.physical_block_size = s->block_size;
 	s->disk = blk_mq_alloc_disk(&s->tags, &lim, s);
 	if (IS_ERR(s->disk)) {
@@ -467,6 +938,11 @@ put:
 	put_disk(s->disk);
 free_tags:
 	blk_mq_free_tag_set(&s->tags);
+destroy_workqueue:
+	spin_lock_irq(&s->lock);
+	stop_io(s);
+	spin_unlock_irq(&s->lock);
+	destroy_workqueue(s->wq);
 close:
 	close_session(s);
 	return ret;
@@ -476,10 +952,11 @@ static void tdm_remove(struct tb_service *svc)
 {
 	struct session *s = tb_service_get_drvdata(svc);
 
-	mutex_lock(&s->io);
-	s->failed = true;
-	mutex_unlock(&s->io);
+	spin_lock_irq(&s->lock);
+	stop_io(s);
+	spin_unlock_irq(&s->lock);
 	del_gendisk(s->disk);
+	destroy_workqueue(s->wq);
 	put_disk(s->disk);
 	blk_mq_free_tag_set(&s->tags);
 	close_session(s);
@@ -487,9 +964,8 @@ static void tdm_remove(struct tb_service *svc)
 
 static const struct tb_service_id tdm_ids[] = {
 	{ .match_flags = TBSVC_MATCH_PROTOCOL_KEY | TBSVC_MATCH_PROTOCOL_ID |
-			 TBSVC_MATCH_PROTOCOL_VERSION | TBSVC_MATCH_PROTOCOL_REVISION,
-	  .protocol_key = "targetdm", .protocol_id = 1, .protocol_version = 1,
-	  .protocol_revision = 2 },
+			 TBSVC_MATCH_PROTOCOL_VERSION,
+	  .protocol_key = "targetdm", .protocol_id = 1, .protocol_version = 1 },
 	{}
 };
 MODULE_DEVICE_TABLE(tbsvc, tdm_ids);

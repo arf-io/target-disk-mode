@@ -1,1 +1,0 @@
-savedcmd_targetdm.ko := ld -r -m elf_x86_64 -z noexecstack --no-warn-rwx-segments --build-id=sha1 --force-group-allocation  -T /usr/lib/modules/7.3.5-arch1-Watanare-No-Fascists-In-My-Kernel-T2-3-t2/build/scripts/module.lds -o targetdm.ko targetdm.o targetdm.mod.o .module-common.o

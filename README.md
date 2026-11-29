@@ -1,18 +1,47 @@
 # Apple Thunderbolt Target Disk Mode for Linux
 
-This out-of-tree module exposes LUN 0 of a Mac in Thunderbolt Target Disk Mode as a Linux block device. On the tested Thunderbolt 3 host and Thunderbolt 2 peer, Linux creates `/dev/tdm-1-1.0` and three partition devices. The name follows the Thunderbolt service, so it can change when you use another port.
+This module exposes LUN 0 of an Intel Mac in Thunderbolt Target Disk Mode as a Linux block device. The device name follows the Thunderbolt service and can change when you use another port. For example, service `1-1.0` appears as `/dev/tdm-1-1.0`.
 
-## Build and use
+## Install
 
-Build against the headers for the running kernel. For read/write access, run these commands from this directory after booting Linux.
+The Omarchy Intel Mac base packages include the driver as `targetdm-dkms`. With that package and headers for your running kernel installed, load it with:
+
+```sh
+sudo modprobe targetdm
+```
+
+On other Linux installations, install your distribution's compiler, make, and running-kernel headers. Then build and load the module from this checkout:
 
 ```sh
 make
-sudo insmod ./targetdm.ko writable=1
-lsblk -o NAME,SIZE,RO,MOUNTPOINTS
+sudo modprobe thunderbolt
+sudo insmod ./targetdm.ko
 ```
 
-Omit `writable=1` to attach read-only. On this machine, the target's EFI partition is `/dev/tdm-1-1.0p1`, labeled `ARCHMAC`. To work with its files after identifying it with `blkid`:
+For a persistent install from source, install DKMS and register the module sources:
+
+```sh
+sudo install -Dm644 -t /usr/src/targetdm-1.1 targetdm.c Makefile dkms.conf
+sudo dkms install targetdm/1.1
+sudo modprobe targetdm
+```
+
+## Attach and mount
+
+Start the target Mac in Target Disk Mode, connect it over Thunderbolt, and identify the block device:
+
+```sh
+lsblk -o NAME,SIZE,FSTYPE,RO,MOUNTPOINTS
+```
+
+The module attaches read-only by default. To enable writes with the installed module, unmount any target volumes before reloading:
+
+```sh
+sudo modprobe -r targetdm
+sudo modprobe targetdm writable=1
+```
+
+When loading a build directly, pass `writable=1` to `insmod ./targetdm.ko`. For example, after confirming which partition is the target's FAT EFI volume, mount it with:
 
 ```sh
 sudo blkid -p /dev/tdm-1-1.0p1
@@ -20,23 +49,27 @@ sudo mkdir -p /mnt/mac-efi
 sudo mount -t vfat -o nosuid,nodev,noexec /dev/tdm-1-1.0p1 /mnt/mac-efi
 ```
 
-Unmount every target partition before ending the session. With just the EFI mounted:
+Unmount every target volume before unloading the driver or disconnecting the cable:
 
 ```sh
 sudo umount /mnt/mac-efi
-sudo rmmod targetdm
+sudo modprobe -r targetdm
 ```
 
 ## Transport
 
-The module binds to the XDomain service `targetdm`, protocol ID 1, version 1, revision 2. It sends the new-login request and negotiates two outgoing and two incoming paths. One pair carries SCSI command and status frames. The other pair carries payloads. Control traffic uses the kernel XDomain configuration API. The four DMA rings use protocol-defined frame markers 1 and 2. Linux documents the service in its [Thunderbolt sysfs ABI](https://github.com/torvalds/linux/blob/master/Documentation/ABI/testing/sysfs-bus-thunderbolt).
+The driver binds to version 1 of the `targetdm` XDomain service. Separate DMA ring pairs carry SCSI commands and status, and data in both directions. New login negotiates 4096-byte frames when the peer advertises them. The legacy login uses 2048-byte frames. One block command can span 256 frames, up to 1 MiB with 4096-byte frames.
 
-The reference was `AppleThunderboltUTDM` 3.0.7 from this host's Catalina 10.15.7 recovery image, build 19H15. The executable's SHA-256 is `d1a3fa05085199c22b12f945050856b84dede6505c067e3208fe9f6296d4cba8`. The Linux module implements the protocol in C and builds without the Apple executable.
+The block queue keeps up to eight requests in flight on the host. It prepares DMA for queued requests while the current command transfers and uses status tags to associate responses with commands. The tested peer can drop commands sent before the preceding status, so a status frame gates the next command. The driver can then submit the next command while retiring the previous request's DMA completions. Aligned payload frames map block pages directly for DMA. Partial or discontiguous frames use coherent buffers.
 
-The block queue serializes requests and transfers up to 4096 bytes per command. It translates Linux cache flushes to SCSI SYNCHRONIZE CACHE. A failed transport command stops subsequent I/O for that session so a delayed completion cannot be attributed to another write. To recover, unmount the target, unload the module, and establish a new session.
+Linux cache flushes fence queued requests and send SCSI SYNCHRONIZE CACHE. If a transport error leaves DMA or write completion ambiguous, the driver stops the rings and fails outstanding I/O. Unmount and reload to start a new session. Outstanding writes are not replayed automatically.
+
+The wire reference is `AppleThunderboltUTDM` 3.0.7 from Catalina 10.15.7 recovery. The original implementation used build 19H15. The queued transport was cross-checked against build 19H2, whose kext executable has SHA-256 `1f3912a19cd217f3a755b62193f1f79975f8b789c498f873408fc3f2de7b8c99`. The Linux module builds without the Apple executable.
 
 ## Hardware verification
 
-Tested on this host's x86-64 7.3.5 T2 kernel. The peer reported 1,953,525,168 logical sectors of 512 bytes. Linux read its GPT and exposed all three partitions. On the FAT32 EFI partition, two newly created files of 16,421 and 1,048,583 bytes survived fsync and unmount. The larger file matched byte for byte after unloading and reloading the driver. Its SHA-256 on both sides of the test was `66d1360aed69c7c86a1acc3641614e54ebdec0cba59ba952be6c73b40c7c6718`. Both files were removed.
+On an x86-64 Linux 7.3.5 T2 host and a Mac reporting one 10 Gb/s lane per direction, the driver matched 384 concurrent direct reads against SHA-256 checksums from the previous 4 KiB driver. Tests covered request sizes from 512 bytes to 1 MiB. The updated driver also wrote and fsynced a 64 MiB plus 512-byte file to the target's EFI volume. The file matched its checksum after unmount and reattach, and was removed.
 
-The EFI volume had its FAT dirty bit set before testing. The read-only filesystem checks before and after testing reported the same boot-sector difference, file count, and allocated cluster count. Testing covered orderly session teardown and reattachment on this particular Mac. Physical hot-unplug during I/O, suspend/resume, larger disks requiring 16-byte SCSI commands, and other protocol revisions are unverified.
+The previous driver read at 8.9 MB/s in a 64 MiB direct-read test. With the installed DKMS module, three 1 GiB `fio` direct-read runs using 1 MiB I/O reached 510 MB/s at queue depth 1 and 534 MB/s at queue depths 4 and 8. These are host throughput measurements for this peer and workload.
+
+The test host had one Target Disk Mode peer. The 2048-byte legacy mode, faster Thunderbolt and USB4 links, hot-unplug during active I/O, and suspend/resume still need hardware validation.
