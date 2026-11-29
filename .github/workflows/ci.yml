@@ -1,0 +1,94 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # The driver needs Thunderbolt APIs that the hosted runners' own kernel
+  # (7.0.0-azure) does not have: tb_ring_throttling(), TB_MAX_FRAME_SIZE and a
+  # probe() that takes the service id. README.md names Linux 7.3.5 as the
+  # tested kernel, so the module is built against that release's headers.
+  KERNEL_VERSION: "7.3.5"
+  KERNEL_SHA256: "8f293f83d54f0b7b9be56863ebc5e4ea79d73e530b4ae55c572be97ef39f0990"
+
+jobs:
+  module:
+    name: build module (Linux 7.3.5 headers)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential dkms bc bison flex libelf-dev libssl-dev xz-utils kmod
+
+      - name: Prepare the kernel tree
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/linux.tar.xz" "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${KERNEL_VERSION}.tar.xz"
+          echo "${KERNEL_SHA256}  $RUNNER_TEMP/linux.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/kernel"
+          tar -xJf "$RUNNER_TEMP/linux.tar.xz" -C "$RUNNER_TEMP/kernel" --strip-components=1
+          rm "$RUNNER_TEMP/linux.tar.xz"
+          cd "$RUNNER_TEMP/kernel"
+          make defconfig
+          scripts/config --module USB4
+          make olddefconfig
+          make -j"$(nproc)" modules_prepare
+
+      # The Makefile has no warning switch of its own. KCFLAGS is the kbuild
+      # variable for extra compiler flags, so every warning in targetdm.c
+      # fails the build. The module is built only, never loaded.
+      # Only the headers are prepared, not a full kernel, so there is no
+      # Module.symvers and modpost can only warn about undefined symbols.
+      - name: Build with warnings as errors
+        env:
+          KBUILD_MODPOST_WARN: "1"
+        run: make KDIR="$RUNNER_TEMP/kernel" KCFLAGS=-Werror
+
+      - name: Check module metadata
+        run: |
+          modinfo ./targetdm.ko
+          test "$(modinfo -F license ./targetdm.ko)" = "Dual MIT/GPL"
+          modinfo -F alias ./targetdm.ko | grep -q targetdm
+
+      - name: Build through DKMS
+        env:
+          KBUILD_MODPOST_WARN: "1"
+        run: |
+          version="$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' dkms.conf)"
+          test -n "$version"
+          sudo install -Dm644 -t "/usr/src/targetdm-$version" targetdm.c Makefile dkms.conf
+          # dkms.conf builds against /usr/lib/modules/<kernelver>/build.
+          sudo mkdir -p "/usr/lib/modules/${KERNEL_VERSION}"
+          sudo ln -sfn "$RUNNER_TEMP/kernel" "/usr/lib/modules/${KERNEL_VERSION}/build"
+          sudo --preserve-env=KBUILD_MODPOST_WARN dkms build "targetdm/$version" -k "$KERNEL_VERSION"
+          sudo dkms status
+
+  tools:
+    name: test tool
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # tests/read_target.py needs a live Target Disk Mode device for its
+      # record, check and bench modes. Without one, check that it compiles,
+      # prints usage, and refuses a path that is not a block device.
+      - name: Self-checks
+        run: |
+          python3 -I -m py_compile tests/read_target.py
+          python3 -I tests/read_target.py --help > /dev/null
+          rc=0
+          python3 -I tests/read_target.py record /dev/null "$RUNNER_TEMP/manifest.json" 2> "$RUNNER_TEMP/err.txt" || rc=$?
+          cat "$RUNNER_TEMP/err.txt"
+          test "$rc" -eq 1
+          grep -q "is not a block device" "$RUNNER_TEMP/err.txt"
+          test ! -e "$RUNNER_TEMP/manifest.json"

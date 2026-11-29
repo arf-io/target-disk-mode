@@ -1,5 +1,7 @@
 # Apple Thunderbolt Target Disk Mode for Linux
 
+[![ci](https://github.com/arf-io/target-disk-mode/actions/workflows/ci.yml/badge.svg)](https://github.com/arf-io/target-disk-mode/actions/workflows/ci.yml)
+
 This module exposes LUN 0 of an Intel Mac in Thunderbolt Target Disk Mode as a Linux block device. The device name follows the Thunderbolt service and can change when you use another port. For example, service `1-1.0` appears as `/dev/tdm-1-1.0`.
 
 It supports Thunderbolt Target Disk Mode only. The driver binds to a Thunderbolt service and has no USB code path.
@@ -97,3 +99,11 @@ The data rings default to a 32 µs interrupt moderation interval. To compare int
 On the same 10 Gb/s link, 8 MiB reads reached 641 MB/s at queue depth 4. With the 32 µs interval, a 1 GiB run achieved 636 MB/s and generated about 48,000 controller interrupts, down from 262,000 with moderation disabled. All 224 concurrent baseline checksum comparisons matched.
 
 The 8 MiB results are from the fast build before automatic transfer downshift and duplex mode were added. Those features passed simulated checks. Legacy 2048-byte frames, live recovery, suspend/resume, and throughput on faster Thunderbolt and USB4 links still need hardware validation.
+
+## Releases
+
+Each push to `main` reads `PACKAGE_VERSION` from `dkms.conf`. If the tag `v<version>` does not exist yet, the release workflow builds the module, tags that commit and publishes a release with a source archive, a DKMS source tarball and SHA-256 checksums; raise `PACKAGE_VERSION` to cut the next one.
+
+## License
+
+The module and the test tool are MIT licensed and may alternatively be used under GPL-2.0; see [LICENSE](LICENSE). The module declares `Dual MIT/GPL`, so loading it does not taint the kernel.
