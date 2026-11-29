@@ -1,0 +1,189 @@
+name: release
+
+# Every push to the default branch tags and publishes a release when the tag
+# v<PACKAGE_VERSION> (from dkms.conf, the single source of the version) does not
+# exist yet. A manual run does everything except create the tag and the
+# release, and uploads the packages as a workflow artifact instead. The input
+# defaults to a dry run; even with dry_run=false a run from any branch other
+# than the default branch never publishes.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and upload the packages as an artifact, but create no tag and no release
+        type: boolean
+        default: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the version and look for its tag
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          version="$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' dkms.conf)"
+          case "$version" in
+            ''|*[!0-9A-Za-z._+-]*) echo "cannot read PACKAGE_VERSION from dkms.conf" >&2; exit 1 ;;
+          esac
+          tag="v$version"
+          found="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" \
+            --jq "[.[] | select(.ref == \"refs/tags/$tag\")] | length")"
+          build=false
+          publish=false
+          if [ "$found" = 0 ]; then
+            build=true
+            if [ "$REF" = "refs/heads/$DEFAULT_BRANCH" ] && { [ "$EVENT_NAME" = push ] || [ "$DRY_RUN" = false ]; }; then
+              publish=true
+            fi
+          elif [ "$EVENT_NAME" = workflow_dispatch ] && [ "$DRY_RUN" = true ]; then
+            build=true
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "build=$build"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+          echo "version $version, tag $tag, tag exists: $([ "$found" = 0 ] && echo no || echo yes), build $build, publish $publish"
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  package:
+    needs: [plan, test]
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      KERNEL_VERSION: "7.3.5"
+      KERNEL_SHA256: "8f293f83d54f0b7b9be56863ebc5e4ea79d73e530b4ae55c572be97ef39f0990"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build the packages
+        run: |
+          mkdir dist
+          git archive --format=tar.gz --prefix="targetdm-$VERSION/" \
+            -o "dist/targetdm-$VERSION-source.tar.gz" HEAD
+          # The DKMS tarball unpacks to targetdm-<version>/, ready for /usr/src.
+          git archive --format=tar.gz --prefix="targetdm-$VERSION/" \
+            -o "dist/targetdm-dkms-$VERSION.tar.gz" HEAD \
+            targetdm.c Makefile dkms.conf LICENSE README.md
+
+      # Prove that the DKMS tarball builds by itself. The module is built,
+      # never loaded.
+      - name: Build the DKMS tarball against Linux 7.3.5 headers
+        env:
+          KBUILD_MODPOST_WARN: "1"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential dkms bc bison flex libelf-dev libssl-dev xz-utils kmod
+          curl -fsSL -o "$RUNNER_TEMP/linux.tar.xz" "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${KERNEL_VERSION}.tar.xz"
+          echo "${KERNEL_SHA256}  $RUNNER_TEMP/linux.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/kernel"
+          tar -xJf "$RUNNER_TEMP/linux.tar.xz" -C "$RUNNER_TEMP/kernel" --strip-components=1
+          rm "$RUNNER_TEMP/linux.tar.xz"
+          (cd "$RUNNER_TEMP/kernel" && make defconfig && scripts/config --module USB4 && make olddefconfig && make -j"$(nproc)" modules_prepare)
+          sudo tar -xzf "dist/targetdm-dkms-$VERSION.tar.gz" -C /usr/src
+          test -f "/usr/src/targetdm-$VERSION/dkms.conf"
+          sudo mkdir -p "/usr/lib/modules/${KERNEL_VERSION}"
+          sudo ln -sfn "$RUNNER_TEMP/kernel" "/usr/lib/modules/${KERNEL_VERSION}/build"
+          sudo --preserve-env=KBUILD_MODPOST_WARN dkms build "targetdm/$VERSION" -k "$KERNEL_VERSION"
+          sudo dkms status
+
+      - name: Write checksums and release notes
+        run: |
+          cd dist
+          for f in *.tar.gz; do
+            sha256sum "$f" > "$f.sha256"
+          done
+          cd ..
+          previous="$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)"
+          {
+            echo "Linux kernel module that exposes an Intel Mac in Thunderbolt Target Disk Mode as a block device. It supports Thunderbolt only; there is no USB support."
+            echo
+            echo "CI compiles the module against the Linux $KERNEL_VERSION headers. It never loads it; the README lists what has been checked on hardware."
+            echo
+            if [ -n "$previous" ]; then
+              echo "Changes since $previous:"
+              git log --no-merges --format='- %s' "$previous..HEAD"
+            else
+              echo "Changes:"
+              git log --no-merges --format='- %s' HEAD
+            fi
+            echo
+            echo "Install with DKMS: unpack targetdm-dkms-$VERSION.tar.gz in /usr/src, then run dkms install targetdm/$VERSION. Verify the download with the matching .sha256 file."
+          } > dist/NOTES.md
+          cat dist/NOTES.md
+          ls -l dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, package]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: dist
+
+      - name: Verify checksums
+        run: |
+          cd dist
+          sha256sum -c ./*.sha256
+
+      # gh creates the tag on the pushed commit through the API.
+      - name: Create the tag and the release
+        run: |
+          cd dist
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "targetdm $VERSION" \
+            --notes-file NOTES.md \
+            ./*.tar.gz ./*.sha256
