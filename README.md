@@ -14,7 +14,7 @@ The Omarchy Intel Mac base packages include the driver as `targetdm-dkms`. With 
 sudo modprobe targetdm
 ```
 
-On other Linux installations, install your distribution's compiler, make, and running-kernel headers. Then build and load the module from this checkout:
+On other Linux installations, install your distribution's compiler, make, and running-kernel headers. The driver needs Thunderbolt kernel APIs that are missing from the 7.0.0-azure kernel headers of the GitHub Ubuntu 24.04 runners (`tb_ring_throttling`, `TB_MAX_FRAME_SIZE`, a `probe` callback that takes the service id). CI compiles it against the Linux 7.3.5 headers and never loads it. Then build and load the module from this checkout:
 
 ```sh
 make
