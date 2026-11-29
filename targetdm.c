@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0 OR MIT
 #include <linux/blk-mq.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
@@ -1554,5 +1554,5 @@ static struct tb_service_driver tdm_driver = {
 	.probe = tdm_probe, .remove = tdm_remove, .id_table = tdm_ids,
 };
 module_driver(tdm_driver, tb_register_service_driver, tb_unregister_service_driver);
-MODULE_LICENSE("GPL");
+MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("Apple Thunderbolt Target Disk Mode initiator");

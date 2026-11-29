@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0 OR MIT
 """Compare raw Target Disk Mode reads across builds and measure throughput."""
 
 import argparse
