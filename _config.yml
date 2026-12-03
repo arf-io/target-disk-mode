@@ -1,0 +1,10 @@
+remote_theme: arf-io/pages-theme
+plugins:
+  - jekyll-remote-theme
+title: "Target Disk Mode for Linux"
+description: "Linux kernel driver that reads the disk of an Intel Mac in Thunderbolt Target Disk Mode."
+exclude:
+  - "Makefile"
+  - "dkms.conf"
+  - "targetdm.c"
+  - "tests"

@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" alt="" width="88" height="88">
+
 # Apple Thunderbolt Target Disk Mode for Linux
 
 [![ci](https://github.com/arf-io/target-disk-mode/actions/workflows/ci.yml/badge.svg)](https://github.com/arf-io/target-disk-mode/actions/workflows/ci.yml)
