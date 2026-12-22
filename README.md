@@ -89,13 +89,15 @@ The driver prepares DMA for queued requests while earlier commands transfer. Sca
 
 Linux cache flushes fence queued requests and send SCSI SYNCHRONIZE CACHE. A SCSI error with a complete payload and nothing sent behind it fails the individual request. If a short payload or transport error leaves completion ambiguous, the driver stops the session. A session that has already fallen back to one command at a time, or never overlapped any, then fails outstanding I/O and stays down. Unmount and reload to start a new session. With `recover=1` the driver answers every fault with a management reset and a fresh login. Outstanding writes are not replayed.
 
+The target has 30 seconds to finish a command, the time Apple's driver sets for reads and writes. The time runs from when the command is sent, so requests waiting behind it do not expire. A timeout logs the command's direction, size and sector.
+
 System suspend flushes writable targets and drains block I/O before logging out. On resume, the driver bonds the link again if it had bonded it, and negotiates the paths again. It reopens the existing block queue only if the target still reports the same geometry and transfer limits.
 
 The wire reference is `AppleThunderboltUTDM` 3.0.7 from Catalina 10.15.7 recovery. The original implementation used build 19H15. The queued transport was cross-checked against build 19H2, whose kext executable has SHA-256 `1f3912a19cd217f3a755b62193f1f79975f8b789c498f873408fc3f2de7b8c99`. The Linux module builds without the Apple executable.
 
 ## Hardware verification
 
-Version 1.3 was tested over Thunderbolt 5, Thunderbolt 4, and USB4, on Apple silicon and Intel Macs. The figures in this section are from versions up to 1.3, which sent one command at a time over one lane. Lane bonding, pipelined reads and split writes have not run against a target. They are covered by the build and by a simulation of the command pipeline.
+Version 1.3 was tested over Thunderbolt 5, Thunderbolt 4, and USB4, on Apple silicon and Intel Macs. The figures in this section are from versions up to 1.3, which sent one command at a time over one lane. Lane bonding, pipelined reads, split writes and the 30-second timeout have not run against a target. They are covered by the build and by a simulation of the command pipeline.
 
 On an x86-64 Linux 7.3.5 T2 host and a Mac reporting one 10 Gb/s lane per direction, the driver matched 384 concurrent direct reads against SHA-256 checksums from the previous 4 KiB driver. Tests covered request sizes from 512 bytes to 1 MiB. The updated driver also wrote and fsynced a 64 MiB plus 512-byte file to the target's EFI volume. The file matched its checksum after unmount and reattach, and was removed.
 

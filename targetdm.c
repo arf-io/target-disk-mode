@@ -35,7 +35,10 @@ MODULE_PARM_DESC(bond, "Bond both lanes of a single-lane link");
 #define TDM_MAX_DATA_IRQ_US 128
 #define TDM_DEFAULT_DATA_IRQ_US 32
 #define TDM_QUEUE_DEPTH 8
-#define TDM_TIMEOUT (10 * HZ)
+#define TDM_TIMEOUT (10 * HZ) /* For the frames of the attach sequence. */
+/* Apple's initiator gives the target 30 seconds for a read or write. */
+#define TDM_IO_TIMEOUT (30 * HZ)
+#define TDM_IO_TIMEOUT_POLL (5 * HZ)
 #define TDM_CONTROL_RETRIES 5
 #define TDM_CONTROL_RETRY_MS 5000
 #define TDM_CAP_NO_E2E BIT(0)
@@ -209,6 +212,7 @@ struct tdm_io {
 	unsigned int frames; /* Frames that hold the whole request. */
 	unsigned int wire_frames; /* Frames this command carries, from the first. */
 	unsigned int bytes; /* Bytes this command carries. */
+	unsigned long sent_at; /* In jiffies, once sent. */
 	u8 done;
 	blk_status_t status;
 	enum channel_id dir;
@@ -1259,6 +1263,7 @@ static void dispatch(struct session *s)
 		s->by_tag[io->rq->tag] = io;
 		s->flush_active = req_op(io->rq) == REQ_OP_FLUSH;
 		io->sent = true;
+		io->sent_at = jiffies;
 		slot = &c->frames[io->rq->tag];
 		slot->io = io;
 		dev_dbg(&s->svc->dev, "tag %u submit sector %llu bytes %u\n",
@@ -1468,14 +1473,22 @@ static blk_status_t tdm_request(struct blk_mq_hw_ctx *hctx,
 static enum blk_eh_timer_return tdm_timeout(struct request *rq)
 {
 	struct session *s = rq->q->queuedata;
+	struct tdm_io *io = blk_mq_rq_to_pdu(rq);
 	unsigned long flags;
 
 	spin_lock_irqsave(&s->lock, flags);
-	if (!s->failed) {
-		struct tdm_io *io = blk_mq_rq_to_pdu(rq);
-
-		dev_err(&s->svc->dev, "SCSI tag %u timed out (completions %#x)\n",
-			io->tag, io->done);
+	/*
+	 * The block layer's timer also covers the time a request waits here
+	 * behind others. The target has its full time from the moment the
+	 * command is sent, and the command holding up a waiting request has a
+	 * timer of its own.
+	 */
+	if (!s->failed && io->sent && time_after_eq(jiffies, io->sent_at + TDM_IO_TIMEOUT)) {
+		dev_err(&s->svc->dev,
+			"SCSI tag %u timed out, %s of %u bytes at sector %llu (completions %#x)\n",
+			io->tag, req_op(rq) == REQ_OP_WRITE ? "write" :
+			req_op(rq) == REQ_OP_READ ? "read" : "flush",
+			io->bytes, (u64)blk_rq_pos(rq), io->done);
 		fail_session(s);
 	}
 	spin_unlock_irqrestore(&s->lock, flags);
@@ -1793,7 +1806,7 @@ static int tdm_probe(struct tb_service *svc)
 	s->tags.nr_hw_queues = 1;
 	s->tags.queue_depth = TDM_QUEUE_DEPTH;
 	s->tags.cmd_size = sizeof(struct tdm_io);
-	s->tags.timeout = TDM_TIMEOUT;
+	s->tags.timeout = TDM_IO_TIMEOUT_POLL;
 	s->tags.numa_node = NUMA_NO_NODE;
 	ret = blk_mq_alloc_tag_set(&s->tags);
 	if (ret)
