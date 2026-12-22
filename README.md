@@ -87,7 +87,7 @@ The disk reports its command size as its optimal I/O size, which sets readahead 
 
 The driver prepares DMA for queued requests while earlier commands transfer. Scatter-gather DMA lets the IOMMU combine aligned 4096-byte fragments. Other contiguous ranges share a DMA mapping across multiple frames. Frames that cannot be mapped directly use coherent buffers allocated as needed. A 2048-byte receive frame can use direct DMA when the mapping still covers the controller's 4096-byte receive span.
 
-Linux cache flushes fence queued requests and send SCSI SYNCHRONIZE CACHE. A SCSI error with a complete payload and nothing sent behind it fails the individual request. If a short payload or transport error leaves completion ambiguous, the driver stops the session. A session that has already fallen back to one command at a time, or never overlapped any, then fails outstanding I/O and stays down. Unmount and reload to start a new session. With `recover=1` the driver answers every fault with a management reset and a fresh login. Outstanding writes are not replayed.
+Linux cache flushes fence queued requests and send SCSI SYNCHRONIZE CACHE. A SCSI error with a complete payload and nothing sent behind it fails the individual request. If a short payload or transport error leaves completion ambiguous, the driver stops the session, fails the outstanding I/O, resets the target and logs in again. Outstanding writes are not replayed. After five faults with no successful command between them the session stays down, as Apple's initiator gives up after five failures in a row. Unmount and reload to start a new one. With `recover=0` a session stays down after its first fault, apart from the single fallback to one command at a time.
 
 The target has 30 seconds to finish a command, the time Apple's driver sets for reads and writes. The time runs from when the command is sent, so requests waiting behind it do not expire. A timeout logs the command's direction, size and sector.
 
@@ -97,7 +97,7 @@ The wire reference is `AppleThunderboltUTDM` 3.0.7 from Catalina 10.15.7 recover
 
 ## Hardware verification
 
-Version 1.3 was tested over Thunderbolt 5, Thunderbolt 4, and USB4, on Apple silicon and Intel Macs. The figures in this section are from versions up to 1.3, which sent one command at a time over one lane. Lane bonding, pipelined reads, split writes and the 30-second timeout have not run against a target. They are covered by the build and by a simulation of the command pipeline.
+Version 1.3 was tested over Thunderbolt 5, Thunderbolt 4, and USB4, on Apple silicon and Intel Macs. The figures in this section are from versions up to 1.3, which sent one command at a time over one lane. Lane bonding, pipelined reads, split writes, the 30-second timeout and recovery by default have not run against a target. They are covered by the build and by a simulation of the command pipeline.
 
 On an x86-64 Linux 7.3.5 T2 host and a Mac reporting one 10 Gb/s lane per direction, the driver matched 384 concurrent direct reads against SHA-256 checksums from the previous 4 KiB driver. Tests covered request sizes from 512 bytes to 1 MiB. The updated driver also wrote and fsynced a 64 MiB plus 512-byte file to the target's EFI volume. The file matched its checksum after unmount and reattach, and was removed.
 

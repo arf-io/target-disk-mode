@@ -18,9 +18,9 @@ static bool writable = true;
 module_param(writable, bool, 0444);
 MODULE_PARM_DESC(writable, "Allow writes to attached disks, 0 attaches them read-only");
 
-static bool recover;
+static bool recover = true;
 module_param(recover, bool, 0444);
-MODULE_PARM_DESC(recover, "Attempt automatic recovery after an I/O fault");
+MODULE_PARM_DESC(recover, "Reset the target and carry on after an I/O fault");
 
 static bool bond = true;
 module_param(bond, bool, 0444);
@@ -39,6 +39,8 @@ MODULE_PARM_DESC(bond, "Bond both lanes of a single-lane link");
 /* Apple's initiator gives the target 30 seconds for a read or write. */
 #define TDM_IO_TIMEOUT (30 * HZ)
 #define TDM_IO_TIMEOUT_POLL (5 * HZ)
+/* Apple's initiator gives up after five failures with no success between. */
+#define TDM_MAX_FAULTS 5
 #define TDM_CONTROL_RETRIES 5
 #define TDM_CONTROL_RETRY_MS 5000
 #define TDM_CAP_NO_E2E BIT(0)
@@ -188,6 +190,7 @@ struct session {
 	unsigned int rx_window; /* Receive descriptors that may be posted at once. */
 	unsigned int write_frames; /* Most frames one write command carries. */
 	unsigned int read_limit, write_limit;
+	unsigned int faults; /* Since a command last succeeded. */
 	unsigned int transfer_kib;
 	u32 next_control_id;
 	u32 block_size;
@@ -883,10 +886,17 @@ static void unreserve(struct session *s, struct tdm_io *io)
 	io->reserved = false;
 }
 
+/* A failed session comes back unless its target keeps failing. */
+static bool may_recover(const struct session *s)
+{
+	return s->retry_gated || (recover && s->faults < TDM_MAX_FAULTS);
+}
+
 static void fail_session(struct session *s)
 {
 	if (!s->failed) {
 		s->reset_required = true;
+		s->faults++;
 		/*
 		 * The target may be unable to queue what this session sent it.
 		 * The first fault after commands have overlapped gets one
@@ -1380,6 +1390,8 @@ static void run_io(struct work_struct *work)
 			 */
 			settled = failed ? req_op(io->rq) != REQ_OP_READ &&
 					   (io->done & TDM_STATUS_DONE) : complete;
+			if (complete && !io->status)
+				s->faults = 0;
 			list_del(&io->node);
 			unreserve(s, io);
 			s->by_tag[io->rq->tag] = NULL;
@@ -1408,8 +1420,7 @@ static void run_io(struct work_struct *work)
 		}
 		io = list_first_entry_or_null(&s->pending, struct tdm_io, node);
 		if (!io) {
-			if (failed && (recover || s->retry_gated) && s->online &&
-			    s->reset_required) {
+			if (failed && may_recover(s) && s->online && s->reset_required) {
 				s->reset_required = false;
 				s->retry_gated = false;
 				s->recovering = true;
@@ -1445,7 +1456,7 @@ static blk_status_t tdm_request(struct blk_mq_hw_ctx *hctx,
 	spin_lock_irqsave(&s->lock, flags);
 	if (s->failed) {
 		bool recovers = s->recovering ||
-				(s->reset_required && (recover || s->retry_gated));
+				(s->reset_required && may_recover(s));
 		blk_status_t status = s->online && recovers ? BLK_STS_RESOURCE : BLK_STS_IOERR;
 
 		spin_unlock_irqrestore(&s->lock, flags);
@@ -1733,6 +1744,7 @@ static void reconnect_session(struct work_struct *work)
 	if (!ret) {
 		ret = post_status_buffers(s);
 		if (!ret) {
+			s->faults = 0;
 			WRITE_ONCE(s->online, true);
 			WRITE_ONCE(s->failed, false);
 		}
