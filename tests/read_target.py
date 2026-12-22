@@ -115,10 +115,12 @@ def benchmark(args, target, capacity, logical):
     stats = target / "stat"
     before = int(stats.read_text().split()[0])
     interrupts_before = controller_interrupts(target)
+    # A buffered run drops the device's page cache first, so readahead sizes the commands.
+    mode = (["--direct=0", "--invalidate=1", "--ioengine=psync"] if args.buffered else
+            ["--direct=1", "--invalidate=0", "--ioengine=libaio", f"--iodepth={args.depth}"])
     result = subprocess.run(
         ["fio", "--readonly", "--name=targetdm", f"--filename={args.device}",
-         "--rw=read", "--direct=1", "--invalidate=0", "--ioengine=libaio",
-         f"--iodepth={args.depth}", f"--bs={block}", f"--size={volume}",
+         "--rw=read", *mode, f"--bs={block}", f"--size={volume}",
          "--eta=never", "--output-format=json"],
         check=True, stdout=subprocess.PIPE, text=True,
     )
@@ -135,7 +137,7 @@ def benchmark(args, target, capacity, logical):
             print(f"Thunderbolt receive link: {lanes} lane(s) at {speed}")
             break
     print(f"{read['bw_bytes'] / 1e6:.1f} MB/s at {args.max_kib} KiB, "
-          f"queue depth {args.depth}")
+          + ("buffered" if args.buffered else f"queue depth {args.depth}"))
     print(f"fio completed {read['total_ios']} reads, kernel completed "
           f"{after - before} block requests")
     if interrupts_before is not None and interrupts_after is not None:
@@ -152,6 +154,8 @@ def main():
     parser.add_argument("--depth", type=int, default=4)
     parser.add_argument("--repeat", type=int, default=4)
     parser.add_argument("--mib", type=int, default=1024)
+    parser.add_argument("--buffered", action="store_true",
+                        help="benchmark through the page cache instead of direct I/O")
     args = parser.parse_args()
     if not 4 <= args.max_kib <= 8192 or not 1 <= args.depth <= 32:
         parser.error("use 4-8192 KiB and a queue depth of 1-32")

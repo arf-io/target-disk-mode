@@ -4,7 +4,7 @@
 
 [![ci](https://github.com/arf-io/target-disk-mode/actions/workflows/ci.yml/badge.svg)](https://github.com/arf-io/target-disk-mode/actions/workflows/ci.yml)
 
-This module exposes LUN 0 of an Intel Mac in Thunderbolt Target Disk Mode as a Linux block device. The device name follows the Thunderbolt service and can change when you use another port. For example, service `1-1.0` appears as `/dev/tdm-1-1.0`.
+This module exposes LUN 0 of a Mac in Thunderbolt Target Disk Mode as a Linux block device. The device name follows the Thunderbolt service and can change when you use another port. For example, service `1-1.0` appears as `/dev/tdm-1-1.0`.
 
 It supports Thunderbolt Target Disk Mode only. The driver binds to a Thunderbolt service and has no USB code path.
 
@@ -27,8 +27,8 @@ sudo insmod ./targetdm.ko
 For a persistent install from source, install DKMS and register the module sources:
 
 ```sh
-sudo install -Dm644 -t /usr/src/targetdm-1.3 targetdm.c Makefile dkms.conf
-sudo dkms install targetdm/1.3
+sudo install -Dm644 -t /usr/src/targetdm-1.4 targetdm.c Makefile dkms.conf
+sudo dkms install targetdm/1.4
 sudo modprobe targetdm
 ```
 
@@ -68,39 +68,58 @@ The driver binds to version 1 of the `targetdm` XDomain service. Separate DMA ri
 
 Login and path-allocation retries follow the recovery kext's five-second retry interval. A retry of the new login uses the original packet format. Each attempt has its own control ID so a late reply cannot be accepted as the response to a newer request.
 
-The block queue keeps up to eight requests in flight on the host. It prepares DMA for queued requests while the current command transfers and uses status tags to associate responses with commands. The tested peer can drop commands sent before the preceding status, so a status frame gates the next command. The driver can then submit the next command while retiring the previous request's DMA completions. Scatter-gather DMA lets the IOMMU combine aligned 4096-byte fragments. Other contiguous ranges share a DMA mapping across multiple frames. Frames that cannot be mapped directly use coherent buffers allocated as needed. A 2048-byte receive frame can use direct DMA when the mapping still covers the controller's 4096-byte receive span.
+### Link width
 
-The login reply describes frame size and flow control. It does not advertise command queue depth. For peers that can overlap reads and writes, `duplex=1` allows one unacknowledged command per direction. Each direction keeps its own status fence because its payload frames carry no tags.
+The Thunderbolt core bonds an XDomain link only with a peer that answers the USB4 inter-domain link state requests. With any other peer it switches lane 1 off, and the link runs at half its width. When the link comes up with one lane, the driver switches lane 1 back on and asks the lane adapters to bond before it opens a session. A bonded link carries both lanes, which is 20 Gb/s on 10 Gb/s lanes. Links that come up bonded stay as they are.
 
-Linux cache flushes fence queued requests and send SCSI SYNCHRONIZE CACHE. A SCSI error with a complete payload fails the individual request. If a short payload or transport error leaves completion ambiguous, the driver stops the rings and fails outstanding I/O. Unmount and reload to start a new session. The experimental `recover=1` option attempts one management reset and a fresh login. Outstanding writes are not replayed automatically.
+The target's lane adapters decide whether the bond completes. If it has not completed after ten seconds, or the target does not log in on the bonded link, the driver returns the link to one lane and attaches there. It does not ask the same target again until the module is reloaded. Load with `bond=0` to skip the request.
 
-System suspend flushes writable targets and drains block I/O before logging out. On resume, the driver negotiates the paths again. It reopens the existing block queue only if the target still reports the same geometry and transfer limits.
+Each attach logs the lane speed, the lane count in each direction, the frame size, the transfer size, and the command depths. The same link figures are in `rx_speed`, `rx_lanes`, `tx_speed` and `tx_lanes` under the XDomain's sysfs directory.
+
+### Command pipeline
+
+The block queue keeps up to eight requests in flight on the host. Read commands are pipelined. The driver sends each read as soon as its receive descriptors are posted, without waiting for the status of the command before it. The receive ring holds descriptors for two full-size reads, 16 MiB with 4096-byte frames, so the next read's buffers are in place while the current one transfers. A session with end-to-end flow control posts one full-size read at a time, because posted descriptors are its credits. The login reply describes frame size and flow control and does not advertise a command queue depth, so the depth is a module parameter. `read_depth` sets how many reads the target holds at once, from 1 to 8. The default is 8. At `read_depth=1` the driver posts a read's descriptors only when that read is next to go and the target owes no status, as version 1.3 did.
+
+Payload frames carry no tags, so each direction's data stream belongs to commands by the order they were sent. Status frames carry tags, and the driver checks that they arrive in that order. A status out of order, or a failed read with other reads behind it, stops the session like any other fault. The first time a session that has overlapped commands stops, the driver resets the target, logs in again, and carries on with one command at a time for the rest of the attach. Reads run again in the new session, and so does any request the target had not received. A write that was sent and not acknowledged fails.
+
+Writes go one at a time by default, with nothing else in flight. A write's payload lands in the target's receive ring without end-to-end credits. If the target drops a frame there while another write's payload follows, it fills the gap from that payload and reports success. Sent alone, the same write times out and fails. `write_depth` from 2 to 8 pipelines writes and lets them overlap reads.
+
+The disk reports its command size as its optimal I/O size, which sets readahead to twice that size. Buffered and filesystem reads then reach the target as full-size commands instead of 128 KiB ones.
+
+### Buffers and faults
+
+The driver prepares DMA for queued requests while earlier commands transfer. Scatter-gather DMA lets the IOMMU combine aligned 4096-byte fragments. Other contiguous ranges share a DMA mapping across multiple frames. Frames that cannot be mapped directly use coherent buffers allocated as needed. A 2048-byte receive frame can use direct DMA when the mapping still covers the controller's 4096-byte receive span.
+
+Linux cache flushes fence queued requests and send SCSI SYNCHRONIZE CACHE. A SCSI error with a complete payload and nothing sent behind it fails the individual request. If a short payload or transport error leaves completion ambiguous, the driver stops the session. A session that has already fallen back to one command at a time, or never overlapped any, then fails outstanding I/O and stays down. Unmount and reload to start a new session. With `recover=1` the driver answers every fault with a management reset and a fresh login. Outstanding writes are not replayed.
+
+System suspend flushes writable targets and drains block I/O before logging out. On resume, the driver bonds the link again if it had bonded it, and negotiates the paths again. It reopens the existing block queue only if the target still reports the same geometry and transfer limits.
 
 The wire reference is `AppleThunderboltUTDM` 3.0.7 from Catalina 10.15.7 recovery. The original implementation used build 19H15. The queued transport was cross-checked against build 19H2, whose kext executable has SHA-256 `1f3912a19cd217f3a755b62193f1f79975f8b789c498f873408fc3f2de7b8c99`. The Linux module builds without the Apple executable.
 
 ## Hardware verification
 
-Every measurement and checksum count in this section is the author's own, taken on one Linux host and one Mac. Nobody else has reproduced them.
+Version 1.3 was tested over Thunderbolt 5, Thunderbolt 4, and USB4, on Apple silicon and Intel Macs. The figures in this section are from versions up to 1.3, which sent one command at a time over one lane.
 
 On an x86-64 Linux 7.3.5 T2 host and a Mac reporting one 10 Gb/s lane per direction, the driver matched 384 concurrent direct reads against SHA-256 checksums from the previous 4 KiB driver. Tests covered request sizes from 512 bytes to 1 MiB. The updated driver also wrote and fsynced a 64 MiB plus 512-byte file to the target's EFI volume. The file matched its checksum after unmount and reattach, and was removed.
 
-The previous driver read at 8.9 MB/s in a 64 MiB direct-read test. With the installed DKMS module, three 1 GiB `fio` direct-read runs using 1 MiB I/O reached 510 MB/s at queue depth 1 and 534 MB/s at queue depths 4 and 8. These are host throughput measurements for this peer and workload.
+The previous driver read at 8.9 MB/s in a 64 MiB direct-read test. With the installed DKMS module, three 1 GiB `fio` direct-read runs using 1 MiB I/O reached 510 MB/s at queue depth 1 and 534 MB/s at queue depths 4 and 8.
 
-To compare builds, record a read-only checksum baseline with the known-good module. Load the candidate with the desired transfer limit, then check the same offsets concurrently and benchmark that size. Keep the target unmounted so its contents and block-request counts stay stable across runs.
+On the same 10 Gb/s link, 8 MiB reads reached 641 MB/s at queue depth 4. With the 32 µs interrupt moderation interval, a 1 GiB run achieved 636 MB/s and generated about 48,000 controller interrupts, down from 262,000 with moderation disabled. All 224 concurrent baseline checksum comparisons matched.
+
+## Comparing builds
+
+Record a read-only checksum baseline with the known-good module. Load the candidate with the desired transfer limit, then check the same offsets concurrently and benchmark that size. Keep the target unmounted so its contents and block-request counts stay stable across runs.
 
 ```sh
 python3 tests/read_target.py record /dev/tdm-1-1.0 baseline.json
 python3 tests/read_target.py check /dev/tdm-1-1.0 baseline.json --depth 8
 python3 tests/read_target.py bench /dev/tdm-1-1.0 --max-kib 8192 --depth 4
+python3 tests/read_target.py bench /dev/tdm-1-1.0 --max-kib 1024 --buffered
 ```
 
-The benchmark requires `fio` with `libaio`. Compare the number of fio reads with the kernel's completed request count to catch cases where large userspace reads split into smaller commands.
+The benchmark requires `fio` with `libaio`. It prints the receive lane count and speed with each result. Compare the number of fio reads with the kernel's completed request count to catch cases where large userspace reads split into smaller commands. With `--buffered` the reads go through the page cache, and the request count shows the command size that readahead produces.
 
 The data rings default to a 32 µs interrupt moderation interval. To compare intervals, change `data_irq_us` when loading the module. The setting accepts 0 to 128 microseconds.
-
-On the same 10 Gb/s link, 8 MiB reads reached 641 MB/s at queue depth 4. With the 32 µs interval, a 1 GiB run achieved 636 MB/s and generated about 48,000 controller interrupts, down from 262,000 with moderation disabled. All 224 concurrent baseline checksum comparisons matched.
-
-The 8 MiB results are from the fast build before automatic transfer downshift and duplex mode were added. Those features passed simulated checks. Legacy 2048-byte frames, live recovery, suspend/resume, and throughput on faster Thunderbolt and USB4 links still need hardware validation.
 
 ## Releases
 

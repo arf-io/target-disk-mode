@@ -5,6 +5,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/dmapool.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/pm.h>
 #include <linux/scatterlist.h>
 #include <linux/thunderbolt.h>
@@ -21,11 +22,13 @@ static bool recover;
 module_param(recover, bool, 0444);
 MODULE_PARM_DESC(recover, "Attempt automatic recovery after an I/O fault");
 
-static bool duplex;
-module_param(duplex, bool, 0444);
-MODULE_PARM_DESC(duplex, "Allow one unacknowledged command in each data direction");
+static bool bond = true;
+module_param(bond, bool, 0444);
+MODULE_PARM_DESC(bond, "Bond both lanes of a single-lane link");
 
 #define TDM_DATA_RING_FRAMES 2048
+/* Receive descriptors for two full-size reads, so the second is always posted. */
+#define TDM_RX_RING_FRAMES (2 * TDM_DATA_RING_FRAMES)
 #define TDM_DEFAULT_TRANSFER_KIB 8192
 #define TDM_MAX_DATA_IRQ_US 128
 #define TDM_DEFAULT_DATA_IRQ_US 32
@@ -45,6 +48,14 @@ MODULE_PARM_DESC(max_transfer_kib, "Maximum KiB per SCSI command (4-8192)");
 static unsigned int data_irq_us = TDM_DEFAULT_DATA_IRQ_US;
 module_param(data_irq_us, uint, 0444);
 MODULE_PARM_DESC(data_irq_us, "Data ring interrupt moderation interval in us (0-128)");
+
+static unsigned int read_depth = TDM_QUEUE_DEPTH;
+module_param(read_depth, uint, 0444);
+MODULE_PARM_DESC(read_depth, "Read commands in flight on the target (1-8)");
+
+static unsigned int write_depth = 1;
+module_param(write_depth, uint, 0444);
+MODULE_PARM_DESC(write_depth, "Write commands in flight on the target (1-8), 1 sends each alone");
 
 enum tdm_op {
 	TDM_LOGIN = 0, TDM_LOGIN_REPLY = 1, TDM_LOGOUT = 2, TDM_RESET = 3,
@@ -160,9 +171,13 @@ struct session {
 	struct list_head pending, ready, active;
 	struct tdm_io *by_tag[TDM_QUEUE_DEPTH];
 	bool failed, flush_active, reset_required, online, recovering;
-	bool suspended, removing;
+	bool suspended, removing, bonded;
+	bool pipelined; /* A command went out while another awaited its status. */
+	bool retry_gated; /* Recover once, into a session without overlap. */
 	unsigned int frame_size;
 	unsigned int max_frames;
+	unsigned int rx_window; /* Receive descriptors that may be posted at once. */
+	unsigned int read_limit, write_limit;
 	unsigned int transfer_kib;
 	u32 next_control_id;
 	u32 block_size;
@@ -189,6 +204,9 @@ struct tdm_io {
 	blk_status_t status;
 	enum channel_id dir;
 	bool bounce;
+	bool reserved; /* Its frames count against the data ring's window. */
+	bool staged; /* Receive descriptors are posted, or none are needed. */
+	bool sent;
 };
 
 struct wire_cmd {
@@ -276,7 +294,8 @@ static int open_channel(struct session *s, int i, int hop)
 	bool tx = i == COMMAND || i == DATA_OUT;
 	bool data = i >= DATA_OUT;
 	unsigned int flags = RING_FLAG_FRAME;
-	unsigned int ring_size = data ? TDM_DATA_RING_FRAMES + 1 : TDM_QUEUE_DEPTH + 1;
+	unsigned int ring_size = i == DATA_IN ? TDM_RX_RING_FRAMES + 1 :
+				 data ? TDM_DATA_RING_FRAMES + 1 : TDM_QUEUE_DEPTH + 1;
 	unsigned int n;
 	int ret;
 
@@ -556,6 +575,8 @@ static int open_session(struct session *s)
 	s->frame_size = caps & TDM_CAP_FRAME_4K ? TB_MAX_FRAME_SIZE : TDM_FRAME_2K;
 	s->max_frames = min(TDM_DATA_RING_FRAMES, s->transfer_kib * 1024 / s->frame_size);
 	s->e2e = !(caps & TDM_CAP_NO_E2E);
+	/* Posted descriptors are the credits that E2E flow control grants. */
+	s->rx_window = s->e2e ? TDM_DATA_RING_FRAMES : TDM_RX_RING_FRAMES;
 	ret = open_channel(s, COMMAND, s->chan[COMMAND].hop);
 	if (ret)
 		return ret;
@@ -830,12 +851,47 @@ static void stop_io(struct session *s)
 	queue_work(s->wq, &s->work);
 }
 
+static unsigned int unacked_commands(const struct session *s)
+{
+	const struct tdm_io *io;
+	unsigned int unacked = 0;
+
+	list_for_each_entry(io, &s->active, node)
+		if (!(io->done & TDM_STATUS_DONE))
+			unacked++;
+	return unacked;
+}
+
+/* Return a request's share of its data ring. Callers hold the session lock. */
+static void unreserve(struct session *s, struct tdm_io *io)
+{
+	if (io->reserved)
+		s->chan[io->dir].active_frames -= io->frames;
+	io->reserved = false;
+}
+
 static void fail_session(struct session *s)
 {
-	if (!s->failed)
+	if (!s->failed) {
 		s->reset_required = true;
+		/*
+		 * The target may be unable to queue what this session sent it.
+		 * The first fault after commands have overlapped gets one
+		 * recovery, into a session that sends them one at a time.
+		 */
+		if (s->pipelined && (s->read_limit > 1 || s->write_limit > 1)) {
+			dev_warn(&s->svc->dev,
+				 "fault after pipelining commands (%u in flight), retrying one at a time\n",
+				 unacked_commands(s));
+			s->read_limit = 1;
+			s->write_limit = 1;
+			s->retry_gated = true;
+		}
+	}
 	stop_io(s);
 }
+
+static void dispatch(struct session *s);
 
 static void data_done(struct tb_ring *ring, struct ring_frame *frame, bool canceled)
 {
@@ -850,11 +906,18 @@ static void data_done(struct tb_ring *ring, struct ring_frame *frame, bool cance
 				   blk_rq_bytes(io->rq));
 	spin_lock_irqsave(&s->lock, flags);
 	dev_dbg(&s->svc->dev, "tag %u data complete (%d, %d)\n", io->tag, ret, canceled);
-	if (canceled || ret)
+	if (!canceled && !ret && !io->sent) {
+		/* An earlier read delivered more frames than it asked for. */
+		dev_err(&s->svc->dev, "payload arrived before the command for tag %u\n",
+			io->tag);
+		ret = -EPROTO;
+	}
+	if (canceled || ret) {
 		fail_session(s);
-	else {
-		slot->channel->active_frames -= io->frames;
+	} else {
+		unreserve(s, io);
 		io->done |= TDM_DATA_DONE;
+		dispatch(s);
 		queue_work(s->wq, &s->work);
 	}
 	spin_unlock_irqrestore(&s->lock, flags);
@@ -893,6 +956,34 @@ static void command_done(struct tb_ring *ring, struct ring_frame *frame, bool ca
 	spin_unlock_irqrestore(&s->lock, flags);
 }
 
+/*
+ * Payload frames carry no tags. Each direction's stream is only attributable
+ * while the target finishes its commands in the order they were sent.
+ */
+static struct tdm_io *sent_before(struct session *s, const struct tdm_io *io)
+{
+	struct tdm_io *other;
+
+	list_for_each_entry(other, &s->active, node) {
+		if (other == io)
+			break;
+		if (other->frames && other->dir == io->dir &&
+		    !(other->done & TDM_STATUS_DONE))
+			return other;
+	}
+	return NULL;
+}
+
+static bool payload_follows(struct session *s, struct tdm_io *io)
+{
+	struct tdm_io *next = io;
+
+	list_for_each_entry_continue(next, &s->active, node)
+		if (next->frames && next->dir == io->dir)
+			return true;
+	return false;
+}
+
 static void status_done(struct tb_ring *ring, struct ring_frame *frame, bool canceled)
 {
 	struct tdm_frame *slot = container_of(frame, struct tdm_frame, frame);
@@ -901,7 +992,7 @@ static void status_done(struct tb_ring *ring, struct ring_frame *frame, bool can
 	const struct wire_status *status = slot->buf;
 	unsigned int size = tb_ring_frame_size(frame);
 	u32 tag;
-	struct tdm_io *io;
+	struct tdm_io *io, *earlier;
 	unsigned long flags;
 
 	spin_lock_irqsave(&s->lock, flags);
@@ -920,6 +1011,13 @@ static void status_done(struct tb_ring *ring, struct ring_frame *frame, bool can
 		fail_session(s);
 		goto unlock;
 	}
+	earlier = io->frames ? sent_before(s, io) : NULL;
+	if (earlier) {
+		dev_err(&s->svc->dev, "SCSI status tag %u overtook tag %u\n",
+			tag, earlier->tag);
+		fail_session(s);
+		goto unlock;
+	}
 
 	if (status->result || status->status) {
 		dev_err_ratelimited(&s->svc->dev, "SCSI tag %u result %u status %#x\n",
@@ -930,14 +1028,25 @@ static void status_done(struct tb_ring *ring, struct ring_frame *frame, bool can
 			goto unlock;
 		}
 		io->status = scsi_error(s, status);
+		/*
+		 * The failed command may have moved less payload than it
+		 * asked for, which shifts the stream under the commands
+		 * already sent behind it.
+		 */
+		if (io->frames && payload_follows(s, io)) {
+			fail_session(s);
+			goto unlock;
+		}
 	}
 
 	io->done |= TDM_STATUS_DONE;
 	dev_dbg(&s->svc->dev, "tag %u status complete\n", tag);
-	if (enqueue(c, slot, 0, 1, status_done))
+	if (enqueue(c, slot, 0, 1, status_done)) {
 		fail_session(s);
-	else
+	} else {
+		dispatch(s);
 		queue_work(s->wq, &s->work);
+	}
 unlock:
 	spin_unlock_irqrestore(&s->lock, flags);
 }
@@ -1010,30 +1119,6 @@ static blk_status_t prepare_io(struct session *s, struct tdm_io *io)
 	return BLK_STS_OK;
 }
 
-static void submit_io(struct session *s, struct tdm_io *io)
-{
-	struct request *rq = io->rq;
-	struct channel *c = &s->chan[COMMAND];
-	struct tdm_frame *slot = &c->frames[rq->tag];
-	const struct wire_cmd *cmd = slot->buf;
-	unsigned long flags;
-	int ret = 0;
-
-	if (io->frames && io->dir == DATA_IN)
-		ret = post_data(s, io);
-
-	spin_lock_irqsave(&s->lock, flags);
-	if (s->failed)
-		goto unlock;
-	dev_dbg(&s->svc->dev, "tag %u submit op %02x sector %llu bytes %u\n",
-		io->tag, cmd->cdb[0], (u64)blk_rq_pos(rq), blk_rq_bytes(rq));
-	slot->io = io;
-	if (ret || enqueue(c, slot, sizeof(*cmd), 1, command_done))
-		fail_session(s);
-unlock:
-	spin_unlock_irqrestore(&s->lock, flags);
-}
-
 static int start_session(struct session *s, u64 *sectors, u32 *block_size);
 
 static int post_status_buffers(struct session *s)
@@ -1099,98 +1184,207 @@ out:
 	}
 }
 
-static struct tdm_io *claim_ready(struct session *s)
+/*
+ * Reads are not held back for the status of the one before, only for the
+ * read depth. The host posts their receive descriptors in advance and sees a
+ * lost command as a status out of order.
+ *
+ * A write's payload lands in the target's receive ring, with no tags and
+ * no end-to-end credits. If frames are dropped there while another write's
+ * payload follows, the target fills the gap from that payload and reports
+ * success. Alone on the link, the same write times out instead. A write
+ * depth of one therefore sends each write with nothing else in flight.
+ */
+static bool may_send(struct session *s, const struct tdm_io *io)
 {
-	struct tdm_io *io = list_first_entry_or_null(&s->ready, struct tdm_io, node);
+	const struct channel *out = &s->chan[DATA_OUT];
+	bool write = io->dir == DATA_OUT;
+	unsigned int reads = 0, writes = 0;
 	struct tdm_io *active;
-	struct channel *data;
-	bool flush;
 
-	if (!io || s->flush_active)
-		return NULL;
-	data = &s->chan[io->dir];
-	if (io->frames > TDM_DATA_RING_FRAMES - data->active_frames)
-		return NULL;
-
-	/*
-	 * Wait for the preceding status. A failed SCSI command may leave
-	 * its untagged DMA stream short, so it also needs confirmed data
-	 * completion before another command can use the stream.
-	 */
-	flush = req_op(io->rq) == REQ_OP_FLUSH;
-	if (flush && !list_empty(&s->active))
-		return NULL;
+	if (s->flush_active)
+		return false;
+	if (req_op(io->rq) == REQ_OP_FLUSH)
+		return list_empty(&s->active);
 	list_for_each_entry(active, &s->active, node) {
-		if (!(active->done & TDM_STATUS_DONE) && (!duplex || active->dir == io->dir))
-			return NULL;
+		/*
+		 * A failed SCSI command may leave its untagged DMA stream
+		 * short. It needs confirmed data completion before another
+		 * command can use the stream.
+		 */
 		if (active->status && !(active->done & TDM_DATA_DONE))
-			return NULL;
+			return false;
+		if (active->done & TDM_STATUS_DONE)
+			continue;
+		if (active->dir == DATA_OUT)
+			writes++;
+		else
+			reads++;
 	}
-
-	list_move_tail(&io->node, &s->active);
-	data->active_frames += io->frames;
-	s->by_tag[io->rq->tag] = io;
-	s->flush_active = flush;
-	return io;
+	if (s->write_limit == 1 && (write ? reads + writes : writes))
+		return false;
+	if (write)
+		return writes < s->write_limit &&
+		       io->frames <= TDM_DATA_RING_FRAMES - out->active_frames;
+	return reads < s->read_limit;
 }
 
-/* Dispatch the next command before retiring DMA mappings from the last one. */
+/* Send every staged command the target can take. Callers hold the session lock. */
+static void dispatch(struct session *s)
+{
+	struct channel *c = &s->chan[COMMAND];
+
+	lockdep_assert_held(&s->lock);
+	while (!s->failed) {
+		struct tdm_io *io = list_first_entry_or_null(&s->ready, struct tdm_io, node);
+		struct tdm_frame *slot;
+
+		if (!io || !io->staged || !may_send(s, io))
+			return;
+		if (unacked_commands(s))
+			s->pipelined = true;
+		list_move_tail(&io->node, &s->active);
+		if (io->dir == DATA_OUT && io->frames) {
+			s->chan[DATA_OUT].active_frames += io->frames;
+			io->reserved = true;
+		}
+		s->by_tag[io->rq->tag] = io;
+		s->flush_active = req_op(io->rq) == REQ_OP_FLUSH;
+		io->sent = true;
+		slot = &c->frames[io->rq->tag];
+		slot->io = io;
+		dev_dbg(&s->svc->dev, "tag %u submit sector %llu bytes %u\n",
+			io->tag, (u64)blk_rq_pos(io->rq), blk_rq_bytes(io->rq));
+		if (enqueue(c, slot, sizeof(struct wire_cmd), 1, command_done))
+			fail_session(s);
+	}
+}
+
+/*
+ * Receive descriptors go to the ring in queue order, ahead of the commands
+ * that fill them, as far as the ring has room. A session that sends reads
+ * one at a time posts nothing ahead: a read's descriptors go in when it is
+ * next to be sent and the target owes no status, so nothing an earlier
+ * command sends can land in them.
+ */
+static struct tdm_io *next_to_stage(struct session *s)
+{
+	struct channel *in = &s->chan[DATA_IN];
+	struct tdm_io *io;
+
+	list_for_each_entry(io, &s->ready, node) {
+		if (io->staged)
+			continue;
+		if (io->dir == DATA_IN && io->frames) {
+			if (s->read_limit == 1 &&
+			    (!list_is_first(&io->node, &s->ready) || unacked_commands(s)))
+				return NULL;
+			if (io->frames > s->rx_window - in->active_frames)
+				return NULL;
+			in->active_frames += io->frames;
+			io->reserved = true;
+			return io;
+		}
+		io->staged = true;
+	}
+	return NULL;
+}
+
+/*
+ * After the first fault that follows overlapped commands, the session recovers
+ * once and carries on one command at a time. Reads run again there, and so does
+ * anything the target never received. A write or flush that was sent is not
+ * replayed.
+ */
+static void end_io(struct tdm_io *io, blk_status_t status, bool retry)
+{
+	if (retry && (req_op(io->rq) == REQ_OP_READ || !io->sent))
+		blk_mq_requeue_request(io->rq, true);
+	else
+		blk_mq_end_request(io->rq, status);
+}
+
+/* Keep commands flowing before retiring DMA mappings from finished ones. */
 static void run_io(struct work_struct *work)
 {
 	struct session *s = container_of(work, struct session, work);
 	struct tdm_io *io;
 	unsigned long flags;
 	blk_status_t status;
-	bool failed;
+	bool failed, retry, complete, settled;
 
 	for (;;) {
 		spin_lock_irqsave(&s->lock, flags);
 		failed = s->failed;
+		retry = failed && s->retry_gated && s->online;
 		if (failed && s->chan[COMMAND].started) {
 			spin_unlock_irqrestore(&s->lock, flags);
 			stop_rings(s);
 			continue;
 		}
 
-		io = failed ? NULL : claim_ready(s);
+		io = failed ? NULL : next_to_stage(s);
 		if (io) {
+			int ret;
+
+			/* Only this worker stages or retires a queued request. */
 			spin_unlock_irqrestore(&s->lock, flags);
-			submit_io(s, io);
+			ret = post_data(s, io);
+			spin_lock_irqsave(&s->lock, flags);
+			if (ret) {
+				fail_session(s);
+			} else {
+				io->staged = true;
+				dispatch(s);
+			}
+			spin_unlock_irqrestore(&s->lock, flags);
 			continue;
 		}
+		if (!failed)
+			dispatch(s);
 
 		io = list_first_entry_or_null(&s->active, struct tdm_io, node);
-		if (io && (failed || io->done == (TDM_COMMAND_DONE | TDM_DATA_DONE |
-						  TDM_STATUS_DONE))) {
+		complete = io && io->done == (TDM_COMMAND_DONE | TDM_DATA_DONE | TDM_STATUS_DONE);
+		if (io && (failed || complete)) {
+			/*
+			 * The target's status settles a write or flush, whatever
+			 * happens to the session afterwards. A read's payload is
+			 * trusted only while the session stands.
+			 */
+			settled = failed ? req_op(io->rq) != REQ_OP_READ &&
+					   (io->done & TDM_STATUS_DONE) : complete;
 			list_del(&io->node);
-			if (!(io->done & TDM_DATA_DONE))
-				s->chan[io->dir].active_frames -= io->frames;
+			unreserve(s, io);
 			s->by_tag[io->rq->tag] = NULL;
 			s->flush_active = false;
 			spin_unlock_irqrestore(&s->lock, flags);
 			if (io->frames)
 				release_buffers(s, io,
-						!failed && !io->status && io->dir == DATA_IN);
+						settled && !io->status && io->dir == DATA_IN);
 			status = io->status;
-			if (failed && !status)
+			if (!settled && !status)
 				status = BLK_STS_IOERR;
-			blk_mq_end_request(io->rq, status);
+			end_io(io, status, retry && !settled);
 			continue;
 		}
 
 		io = list_first_entry_or_null(&s->ready, struct tdm_io, node);
 		if (io && failed) {
 			list_del(&io->node);
+			/* A read holds its receive window from staging onwards. */
+			unreserve(s, io);
 			spin_unlock_irqrestore(&s->lock, flags);
 			if (io->frames)
 				release_buffers(s, io, false);
-			blk_mq_end_request(io->rq, BLK_STS_IOERR);
+			end_io(io, BLK_STS_IOERR, retry);
 			continue;
 		}
 		io = list_first_entry_or_null(&s->pending, struct tdm_io, node);
 		if (!io) {
-			if (failed && recover && s->online && s->reset_required) {
+			if (failed && (recover || s->retry_gated) && s->online &&
+			    s->reset_required) {
 				s->reset_required = false;
+				s->retry_gated = false;
 				s->recovering = true;
 				spin_unlock_irqrestore(&s->lock, flags);
 				recover_session(s);
@@ -1202,11 +1396,13 @@ static void run_io(struct work_struct *work)
 		list_del(&io->node);
 		spin_unlock_irqrestore(&s->lock, flags);
 		status = failed ? BLK_STS_IOERR : prepare_io(s, io);
-		if (status)
-			blk_mq_end_request(io->rq, status);
-		/* The worker is the only reader and writer of the ready list. */
-		else
-			list_add_tail(&io->node, &s->ready);
+		if (status) {
+			end_io(io, status, retry);
+			continue;
+		}
+		spin_lock_irqsave(&s->lock, flags);
+		list_add_tail(&io->node, &s->ready);
+		spin_unlock_irqrestore(&s->lock, flags);
 	}
 }
 
@@ -1220,8 +1416,9 @@ static blk_status_t tdm_request(struct blk_mq_hw_ctx *hctx,
 
 	spin_lock_irqsave(&s->lock, flags);
 	if (s->failed) {
-		blk_status_t status = recover && s->online && (s->reset_required || s->recovering) ?
-				      BLK_STS_RESOURCE : BLK_STS_IOERR;
+		bool recovers = s->recovering ||
+				(s->reset_required && (recover || s->retry_gated));
+		blk_status_t status = s->online && recovers ? BLK_STS_RESOURCE : BLK_STS_IOERR;
 
 		spin_unlock_irqrestore(&s->lock, flags);
 		return status;
@@ -1358,9 +1555,102 @@ static int negotiate_session(struct session *s)
 	}
 }
 
+/* Targets whose link did not bond. One attempt is made per module load. */
+static DEFINE_MUTEX(bond_lock);
+static uuid_t bond_declined[8]; /* A null UUID marks a free slot. */
+static unsigned int bond_declined_next;
+
+static bool bond_was_declined(const uuid_t *target)
+{
+	unsigned int i;
+
+	guard(mutex)(&bond_lock);
+	for (i = 0; i < ARRAY_SIZE(bond_declined); i++)
+		if (!uuid_is_null(target) && uuid_equal(&bond_declined[i], target))
+			return true;
+	return false;
+}
+
+static void bond_set_declined(const uuid_t *target, bool declined)
+{
+	unsigned int i, slot = ARRAY_SIZE(bond_declined);
+
+	guard(mutex)(&bond_lock);
+	for (i = 0; i < ARRAY_SIZE(bond_declined); i++) {
+		if (uuid_equal(&bond_declined[i], target)) {
+			slot = i;
+			break;
+		}
+		if (slot == ARRAY_SIZE(bond_declined) && uuid_is_null(&bond_declined[i]))
+			slot = i;
+	}
+	if (!declined) {
+		if (i < ARRAY_SIZE(bond_declined))
+			bond_declined[i] = uuid_null;
+		return;
+	}
+	/* A full table forgets its oldest target. */
+	if (slot == ARRAY_SIZE(bond_declined))
+		slot = bond_declined_next++ % ARRAY_SIZE(bond_declined);
+	bond_declined[slot] = *target;
+}
+
+/*
+ * The Thunderbolt core bonds an XDomain link only when the peer answers the
+ * USB4 inter-domain link state requests. With any other peer it switches
+ * lane 1 off and the link stays at half its width. Bring lane 1 back and ask
+ * the lane adapters to bond. The target's adapters decide whether they do.
+ */
+static void bond_lanes(struct session *s)
+{
+	struct tb_xdomain *xd = tb_service_parent(s->svc);
+	int ret;
+
+	if (!bond || xd->link_width != TB_LINK_WIDTH_SINGLE)
+		return;
+	if (bond_was_declined(xd->remote_uuid)) {
+		dev_info(&s->svc->dev, "lane bonding did not complete earlier, not retrying\n");
+		return;
+	}
+	/* Recorded first, in case the attempt takes the link down with it. */
+	bond_set_declined(xd->remote_uuid, true);
+	ret = tb_xdomain_lane_bonding_enable(xd);
+	if (ret) {
+		tb_xdomain_lane_bonding_disable(xd);
+		dev_info(&s->svc->dev, "target did not bond lanes: %d\n", ret);
+		return;
+	}
+	s->bonded = true;
+}
+
+static void report_link(struct session *s)
+{
+	struct tb_xdomain *xd = tb_service_parent(s->svc);
+	unsigned int tx = 1, rx = 1;
+
+	switch (xd->link_width) {
+	case TB_LINK_WIDTH_DUAL:
+		tx = rx = 2;
+		break;
+	case TB_LINK_WIDTH_ASYM_TX:
+		tx = 3;
+		break;
+	case TB_LINK_WIDTH_ASYM_RX:
+		rx = 3;
+		break;
+	default:
+		break;
+	}
+	dev_info(&s->svc->dev,
+		 "%u Gb/s lanes, %u out and %u in, %u-byte frames%s, %u KiB per command, depth %u read %u write\n",
+		 xd->link_speed, tx, rx, s->frame_size, s->e2e ? " with E2E flow control" : "",
+		 s->max_frames * s->frame_size >> 10, s->read_limit, s->write_limit);
+}
+
 static void reconnect_session(struct work_struct *work)
 {
 	struct session *s = container_of(work, struct session, reconnect);
+	struct tb_xdomain *xd = tb_service_parent(s->svc);
 	struct request_queue *q = s->disk->queue;
 	unsigned int frame_size = s->frame_size;
 	unsigned int max_frames = s->max_frames;
@@ -1371,6 +1661,9 @@ static void reconnect_session(struct work_struct *work)
 	if (READ_ONCE(s->removing))
 		return;
 
+	/* Bond again in case the link retrained while the host slept. */
+	if (s->bonded && !READ_ONCE(xd->is_unplugged) && tb_xdomain_lane_bonding_enable(xd))
+		tb_xdomain_lane_bonding_disable(xd);
 	ret = start_session(s, &sectors, &block_size);
 	if (!ret && (sectors != s->sectors || block_size != s->block_size ||
 		     frame_size != s->frame_size || max_frames != s->max_frames))
@@ -1402,7 +1695,9 @@ static int tdm_probe(struct tb_service *svc)
 	int ret;
 
 	if (max_transfer_kib < max_t(unsigned int, 4, PAGE_SIZE >> 10) ||
-	    max_transfer_kib > 8192 || data_irq_us > TDM_MAX_DATA_IRQ_US)
+	    max_transfer_kib > 8192 || data_irq_us > TDM_MAX_DATA_IRQ_US ||
+	    !read_depth || read_depth > TDM_QUEUE_DEPTH ||
+	    !write_depth || write_depth > TDM_QUEUE_DEPTH)
 		return -EINVAL;
 
 	s = devm_kzalloc(&svc->dev, sizeof(*s), GFP_KERNEL);
@@ -1410,18 +1705,35 @@ static int tdm_probe(struct tb_service *svc)
 		return -ENOMEM;
 	s->svc = svc;
 	s->next_control_id = 1;
+	s->read_limit = read_depth;
+	s->write_limit = write_depth;
 	spin_lock_init(&s->lock);
 	INIT_LIST_HEAD(&s->pending);
 	INIT_LIST_HEAD(&s->ready);
 	INIT_LIST_HEAD(&s->active);
 	INIT_WORK(&s->work, run_io);
 	INIT_WORK(&s->reconnect, reconnect_session);
+	/* The link changes width before any path crosses it. */
+	bond_lanes(s);
 	ret = negotiate_session(s);
+	if (ret && s->bonded && !READ_ONCE(tb_service_parent(svc)->is_unplugged)) {
+		dev_info(&svc->dev, "attach failed on the bonded link (%d), retrying on one lane\n",
+			 ret);
+		close_session(s);
+		tb_xdomain_lane_bonding_disable(tb_service_parent(svc));
+		s->bonded = false;
+		ret = negotiate_session(s);
+	}
 	if (ret)
 		goto close;
+	report_link(s);
 	s->sg = kvcalloc(TDM_QUEUE_DEPTH * s->max_frames, sizeof(*s->sg), GFP_KERNEL);
 
-	s->wq = alloc_ordered_workqueue("targetdm", 0);
+	/*
+	 * The worker stops rings, which flushes NHI work on the system
+	 * workqueue, so it cannot be a memory reclaim workqueue.
+	 */
+	s->wq = alloc_ordered_workqueue("targetdm", WQ_HIGHPRI);
 	if (!s->wq) {
 		ret = -ENOMEM;
 		goto close;
@@ -1441,6 +1753,11 @@ static int tdm_probe(struct tb_service *svc)
 		goto destroy_workqueue;
 	lim.max_hw_sectors = s->max_frames * (s->frame_size >> 9);
 	lim.max_user_sectors = lim.max_hw_sectors;
+	/*
+	 * Each command costs the target a fixed turnaround. Sizing readahead
+	 * from the command size keeps buffered reads at full-size commands.
+	 */
+	lim.io_opt = lim.max_hw_sectors << SECTOR_SHIFT;
 	lim.max_segments = s->max_frames;
 	lim.logical_block_size = lim.physical_block_size = s->block_size;
 	s->disk = blk_mq_alloc_disk(&s->tags, &lim, s);
@@ -1452,17 +1769,21 @@ static int tdm_probe(struct tb_service *svc)
 	snprintf(s->disk->disk_name, DISK_NAME_LEN, "tdm-%s", dev_name(&svc->dev));
 	set_capacity(s->disk, s->sectors);
 	set_disk_ro(s->disk, !writable);
-	ret = device_add_disk(&svc->dev, s->disk, NULL);
-	if (ret)
-		goto put;
 	tb_service_set_drvdata(svc, s);
+	/* Online before the partition scan, so a fault there can recover. */
 	spin_lock_irq(&s->lock);
 	WRITE_ONCE(s->online, true);
-	if (s->reset_required)
-		queue_work(s->wq, &s->work);
 	spin_unlock_irq(&s->lock);
+	ret = device_add_disk(&svc->dev, s->disk, NULL);
+	if (ret)
+		goto offline;
+	if (s->bonded)
+		bond_set_declined(tb_service_parent(svc)->remote_uuid, false);
 	return 0;
-put:
+offline:
+	spin_lock_irq(&s->lock);
+	WRITE_ONCE(s->online, false);
+	spin_unlock_irq(&s->lock);
 	put_disk(s->disk);
 free_tags:
 	blk_mq_free_tag_set(&s->tags);
