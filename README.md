@@ -57,7 +57,7 @@ sudo modprobe -r targetdm
 
 ## Transport
 
-The driver binds to version 1 of the `targetdm` XDomain service. Separate DMA ring pairs carry SCSI commands and status, and data in both directions. New login negotiates 4096-byte frames when the peer advertises them. The legacy login uses 2048-byte frames. The driver starts with the largest transfer its data ring can hold, up to 8 MiB with 4096-byte frames or 4 MiB with 2048-byte frames. Before publishing the disk, it tests transfers above 1 MiB with a read. If the read fails, the driver drops the session and halves the transfer size, down to 1 MiB. Set a lower ceiling with `max_transfer_kib`. Check both `max_hw_sectors_kb` and `max_sectors_kb` under the block device's sysfs `queue/` directory when selecting a benchmark size.
+The driver binds to version 1 of the `targetdm` XDomain service. Separate DMA ring pairs carry SCSI commands and status, and data in both directions. New login negotiates 4096-byte frames when the peer advertises them. The legacy login uses 2048-byte frames. The driver starts with the largest read its data ring can hold, up to 8 MiB with 4096-byte frames or 4 MiB with 2048-byte frames. Before publishing the disk, it tests transfers above 1 MiB with a read. If the read fails, the driver drops the session and halves the transfer size, down to 1 MiB. Set a lower ceiling with `max_transfer_kib`. Write commands carry up to 1 MiB, set by `max_write_kib`, and larger write requests go out as several commands. Check both `max_hw_sectors_kb` and `max_sectors_kb` under the block device's sysfs `queue/` directory when selecting a benchmark size.
 
 Login and path-allocation retries follow the recovery kext's five-second retry interval. A retry of the new login uses the original packet format. Each attempt has its own control ID so a late reply cannot be accepted as the response to a newer request.
 
@@ -67,7 +67,11 @@ The Thunderbolt core bonds an XDomain link only with a peer that answers the USB
 
 The target's lane adapters decide whether the bond completes. If it has not completed after ten seconds, or the target does not log in on the bonded link, the driver returns the link to one lane and attaches there. It does not ask the same target again until the module is reloaded. Load with `bond=0` to skip the request.
 
-Each attach logs the lane speed, the lane count in each direction, the frame size, the transfer size, and the command depths. The same link figures are in `rx_speed`, `rx_lanes`, `tx_speed` and `tx_lanes` under the XDomain's sysfs directory.
+Each attach logs the lane speed, the lane count in each direction, the frame size, the transfer size, the write size, and the command depths. The same link figures are in `rx_speed`, `rx_lanes`, `tx_speed` and `tx_lanes` under the XDomain's sysfs directory.
+
+### Write size
+
+The target does not advertise how much payload it takes in one write command. Apple's initiator, `AppleThunderboltUTDM` 3.0.7, sets 1 MiB as the most it sends in one command, for reads and for writes, so a Mac never sends the target more. The driver follows that for writes. A write command carries at most 1 MiB, and a larger write request goes out as several commands, each acknowledged before the next is sent. `max_write_kib` sets the size, from 4 to 8192. Reads stay at up to 8 MiB, because the driver posts their receive buffers itself and tests that size with a read at each attach.
 
 ### Command pipeline
 
@@ -91,7 +95,7 @@ The wire reference is `AppleThunderboltUTDM` 3.0.7 from Catalina 10.15.7 recover
 
 ## Hardware verification
 
-Version 1.3 was tested over Thunderbolt 5, Thunderbolt 4, and USB4, on Apple silicon and Intel Macs. The figures in this section are from versions up to 1.3, which sent one command at a time over one lane.
+Version 1.3 was tested over Thunderbolt 5, Thunderbolt 4, and USB4, on Apple silicon and Intel Macs. The figures in this section are from versions up to 1.3, which sent one command at a time over one lane. Lane bonding, pipelined reads and split writes have not run against a target. They are covered by the build and by a simulation of the command pipeline.
 
 On an x86-64 Linux 7.3.5 T2 host and a Mac reporting one 10 Gb/s lane per direction, the driver matched 384 concurrent direct reads against SHA-256 checksums from the previous 4 KiB driver. Tests covered request sizes from 512 bytes to 1 MiB. The updated driver also wrote and fsynced a 64 MiB plus 512-byte file to the target's EFI volume. The file matched its checksum after unmount and reattach, and was removed.
 

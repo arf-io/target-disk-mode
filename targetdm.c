@@ -30,6 +30,8 @@ MODULE_PARM_DESC(bond, "Bond both lanes of a single-lane link");
 /* Receive descriptors for two full-size reads, so the second is always posted. */
 #define TDM_RX_RING_FRAMES (2 * TDM_DATA_RING_FRAMES)
 #define TDM_DEFAULT_TRANSFER_KIB 8192
+/* Apple's initiator never puts more than 1 MiB in one command. */
+#define TDM_DEFAULT_WRITE_KIB 1024
 #define TDM_MAX_DATA_IRQ_US 128
 #define TDM_DEFAULT_DATA_IRQ_US 32
 #define TDM_QUEUE_DEPTH 8
@@ -44,6 +46,10 @@ MODULE_PARM_DESC(bond, "Bond both lanes of a single-lane link");
 static unsigned int max_transfer_kib = TDM_DEFAULT_TRANSFER_KIB;
 module_param(max_transfer_kib, uint, 0444);
 MODULE_PARM_DESC(max_transfer_kib, "Maximum KiB per SCSI command (4-8192)");
+
+static unsigned int max_write_kib = TDM_DEFAULT_WRITE_KIB;
+module_param(max_write_kib, uint, 0444);
+MODULE_PARM_DESC(max_write_kib, "Maximum KiB per write command (4-8192), larger writes go out in several");
 
 static unsigned int data_irq_us = TDM_DEFAULT_DATA_IRQ_US;
 module_param(data_irq_us, uint, 0444);
@@ -177,6 +183,7 @@ struct session {
 	unsigned int frame_size;
 	unsigned int max_frames;
 	unsigned int rx_window; /* Receive descriptors that may be posted at once. */
+	unsigned int write_frames; /* Most frames one write command carries. */
 	unsigned int read_limit, write_limit;
 	unsigned int transfer_kib;
 	u32 next_control_id;
@@ -199,7 +206,9 @@ struct tdm_io {
 	struct scatterlist *sg;
 	unsigned int sg_nents;
 	u32 tag;
-	unsigned int frames;
+	unsigned int frames; /* Frames that hold the whole request. */
+	unsigned int wire_frames; /* Frames this command carries, from the first. */
+	unsigned int bytes; /* Bytes this command carries. */
 	u8 done;
 	blk_status_t status;
 	enum channel_id dir;
@@ -866,7 +875,7 @@ static unsigned int unacked_commands(const struct session *s)
 static void unreserve(struct session *s, struct tdm_io *io)
 {
 	if (io->reserved)
-		s->chan[io->dir].active_frames -= io->frames;
+		s->chan[io->dir].active_frames -= io->wire_frames;
 	io->reserved = false;
 }
 
@@ -927,9 +936,8 @@ static int post_data(struct session *s, struct tdm_io *io)
 {
 	struct tdm_frame *slots = data_slots(s, io);
 
-	slots[io->frames - 1].io = io;
-	return enqueue(&s->chan[io->dir], slots, blk_rq_bytes(io->rq),
-		       io->frames, data_done);
+	slots[io->wire_frames - 1].io = io;
+	return enqueue(&s->chan[io->dir], slots, io->bytes, io->wire_frames, data_done);
 }
 
 static void command_done(struct tb_ring *ring, struct ring_frame *frame, bool canceled)
@@ -1051,9 +1059,8 @@ unlock:
 	spin_unlock_irqrestore(&s->lock, flags);
 }
 
-static bool build_cdb(struct session *s, struct request *rq, u8 cdb[16])
+static bool build_cdb(struct session *s, struct request *rq, size_t bytes, u8 cdb[16])
 {
-	size_t bytes = blk_rq_bytes(rq);
 	u32 sectors_per_block = s->block_size >> 9;
 	u64 lba = div_u64(blk_rq_pos(rq), sectors_per_block);
 	u32 blocks = bytes / s->block_size;
@@ -1068,8 +1075,9 @@ static bool build_cdb(struct session *s, struct request *rq, u8 cdb[16])
 			return false;
 		fallthrough;
 	case REQ_OP_READ:
-		if (!bytes || bytes > s->max_frames * s->frame_size ||
-		    bytes % s->block_size || blk_rq_pos(rq) % sectors_per_block)
+		if (!bytes || blk_rq_bytes(rq) > s->max_frames * s->frame_size ||
+		    bytes % s->block_size || blk_rq_bytes(rq) % s->block_size ||
+		    blk_rq_pos(rq) % sectors_per_block)
 			return false;
 		if (lba <= U32_MAX && blocks - 1 <= U32_MAX - lba) {
 			cdb[0] = write ? 0x2a : 0x28;
@@ -1094,11 +1102,11 @@ static blk_status_t prepare_io(struct session *s, struct tdm_io *io)
 	unsigned int n;
 
 	memset(cmd, 0, sizeof(*cmd));
-	if (!build_cdb(s, rq, cmd->cdb))
+	if (!build_cdb(s, rq, io->bytes, cmd->cdb))
 		return BLK_STS_IOERR;
 	cmd->protocol = utdm_uuid;
 	cmd->tag = cpu_to_le32(io->tag);
-	cmd->length_lo = cpu_to_le32(blk_rq_bytes(rq));
+	cmd->length_lo = cpu_to_le32(io->bytes);
 	if (!io->frames)
 		return BLK_STS_OK;
 
@@ -1225,7 +1233,7 @@ static bool may_send(struct session *s, const struct tdm_io *io)
 		return false;
 	if (write)
 		return writes < s->write_limit &&
-		       io->frames <= TDM_DATA_RING_FRAMES - out->active_frames;
+		       io->wire_frames <= TDM_DATA_RING_FRAMES - out->active_frames;
 	return reads < s->read_limit;
 }
 
@@ -1245,7 +1253,7 @@ static void dispatch(struct session *s)
 			s->pipelined = true;
 		list_move_tail(&io->node, &s->active);
 		if (io->dir == DATA_OUT && io->frames) {
-			s->chan[DATA_OUT].active_frames += io->frames;
+			s->chan[DATA_OUT].active_frames += io->wire_frames;
 			io->reserved = true;
 		}
 		s->by_tag[io->rq->tag] = io;
@@ -1254,7 +1262,7 @@ static void dispatch(struct session *s)
 		slot = &c->frames[io->rq->tag];
 		slot->io = io;
 		dev_dbg(&s->svc->dev, "tag %u submit sector %llu bytes %u\n",
-			io->tag, (u64)blk_rq_pos(io->rq), blk_rq_bytes(io->rq));
+			io->tag, (u64)blk_rq_pos(io->rq), io->bytes);
 		if (enqueue(c, slot, sizeof(struct wire_cmd), 1, command_done))
 			fail_session(s);
 	}
@@ -1298,10 +1306,24 @@ static struct tdm_io *next_to_stage(struct session *s)
  */
 static void end_io(struct tdm_io *io, blk_status_t status, bool retry)
 {
-	if (retry && (req_op(io->rq) == REQ_OP_READ || !io->sent))
-		blk_mq_requeue_request(io->rq, true);
-	else
-		blk_mq_end_request(io->rq, status);
+	struct request *rq = io->rq;
+
+	if (retry && (req_op(rq) == REQ_OP_READ || !io->sent)) {
+		blk_mq_requeue_request(rq, true);
+		return;
+	}
+	/*
+	 * A write larger than one command went out in part. The block layer
+	 * takes those bytes off the request, which then comes back for the rest.
+	 */
+	if (!status && io->bytes < blk_rq_bytes(rq)) {
+		if (blk_update_request(rq, BLK_STS_OK, io->bytes))
+			blk_mq_requeue_request(rq, true);
+		else
+			__blk_mq_end_request(rq, BLK_STS_OK);
+		return;
+	}
+	blk_mq_end_request(rq, status);
 }
 
 /* Keep commands flowing before retiring DMA mappings from finished ones. */
@@ -1412,6 +1434,7 @@ static blk_status_t tdm_request(struct blk_mq_hw_ctx *hctx,
 	struct request *rq = bd->rq;
 	struct session *s = rq->q->queuedata;
 	struct tdm_io *io = blk_mq_rq_to_pdu(rq);
+	unsigned int frames, wire;
 	unsigned long flags;
 
 	spin_lock_irqsave(&s->lock, flags);
@@ -1423,10 +1446,15 @@ static blk_status_t tdm_request(struct blk_mq_hw_ctx *hctx,
 		spin_unlock_irqrestore(&s->lock, flags);
 		return status;
 	}
+	frames = DIV_ROUND_UP(blk_rq_bytes(rq), s->frame_size);
+	/* A write command carries a bounded number of frames. */
+	wire = req_op(rq) == REQ_OP_WRITE ? min(frames, s->write_frames) : frames;
 	*io = (struct tdm_io) {
 		.rq = rq,
 		.tag = rq->tag + 2,
-		.frames = DIV_ROUND_UP(blk_rq_bytes(rq), s->frame_size),
+		.frames = frames,
+		.wire_frames = wire,
+		.bytes = min_t(u64, blk_rq_bytes(rq), (u64)wire * s->frame_size),
 		.done = blk_rq_bytes(rq) ? 0 : TDM_DATA_DONE,
 		.dir = req_op(rq) == REQ_OP_WRITE ? DATA_OUT : DATA_IN,
 	};
@@ -1623,6 +1651,22 @@ static void bond_lanes(struct session *s)
 	s->bonded = true;
 }
 
+/*
+ * The target's host interface discards a frame that arrives when its receive
+ * ring has no descriptor (USB4 2.0, 12.4.2.1), and a write's payload goes out
+ * with no credits to hold it back. How many descriptors the target posts is
+ * not advertised. Apple's initiator writes at most 1 MiB per command, so that
+ * much fits. A larger write goes out as several commands of whole frames and
+ * whole logical blocks.
+ */
+static unsigned int write_frames(const struct session *s)
+{
+	unsigned int unit = max(s->frame_size, s->block_size);
+	unsigned int bytes = max(round_down(max_write_kib * 1024, unit), unit);
+
+	return min(s->max_frames, bytes / s->frame_size);
+}
+
 static void report_link(struct session *s)
 {
 	struct tb_xdomain *xd = tb_service_parent(s->svc);
@@ -1642,9 +1686,10 @@ static void report_link(struct session *s)
 		break;
 	}
 	dev_info(&s->svc->dev,
-		 "%u Gb/s lanes, %u out and %u in, %u-byte frames%s, %u KiB per command, depth %u read %u write\n",
+		 "%u Gb/s lanes, %u out and %u in, %u-byte frames%s, %u KiB per command, %u KiB per write, depth %u read %u write\n",
 		 xd->link_speed, tx, rx, s->frame_size, s->e2e ? " with E2E flow control" : "",
-		 s->max_frames * s->frame_size >> 10, s->read_limit, s->write_limit);
+		 s->max_frames * s->frame_size >> 10, s->write_frames * s->frame_size >> 10,
+		 s->read_limit, s->write_limit);
 }
 
 static void reconnect_session(struct work_struct *work)
@@ -1696,6 +1741,7 @@ static int tdm_probe(struct tb_service *svc)
 
 	if (max_transfer_kib < max_t(unsigned int, 4, PAGE_SIZE >> 10) ||
 	    max_transfer_kib > 8192 || data_irq_us > TDM_MAX_DATA_IRQ_US ||
+	    max_write_kib < 4 || max_write_kib > 8192 ||
 	    !read_depth || read_depth > TDM_QUEUE_DEPTH ||
 	    !write_depth || write_depth > TDM_QUEUE_DEPTH)
 		return -EINVAL;
@@ -1726,6 +1772,7 @@ static int tdm_probe(struct tb_service *svc)
 	}
 	if (ret)
 		goto close;
+	s->write_frames = write_frames(s);
 	report_link(s);
 	s->sg = kvcalloc(TDM_QUEUE_DEPTH * s->max_frames, sizeof(*s->sg), GFP_KERNEL);
 
