@@ -14,9 +14,9 @@
 #include <scsi/scsi_common.h>
 #include <scsi/scsi_proto.h>
 
-static bool writable;
+static bool writable = true;
 module_param(writable, bool, 0444);
-MODULE_PARM_DESC(writable, "Allow writes to attached disks");
+MODULE_PARM_DESC(writable, "Allow writes to attached disks, 0 attaches them read-only");
 
 static bool recover;
 module_param(recover, bool, 0444);

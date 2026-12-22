@@ -40,14 +40,7 @@ Start the target Mac in Target Disk Mode, connect it over Thunderbolt, and ident
 lsblk -o NAME,SIZE,FSTYPE,RO,MOUNTPOINTS
 ```
 
-The module attaches read-only by default. To enable writes with the installed module, unmount any target volumes before reloading:
-
-```sh
-sudo modprobe -r targetdm
-sudo modprobe targetdm writable=1
-```
-
-When loading a build directly, pass `writable=1` to `insmod ./targetdm.ko`. For example, after confirming which partition is the target's FAT EFI volume, mount it with:
+The module attaches the disk read-write. Load it with `writable=0` for a read-only attach. For example, after confirming which partition is the target's FAT EFI volume, mount it with:
 
 ```sh
 sudo blkid -p /dev/tdm-1-1.0p1
