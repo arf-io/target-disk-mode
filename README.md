@@ -120,4 +120,4 @@ Each push to `main` reads `PACKAGE_VERSION` from `dkms.conf`. If the tag `v<vers
 
 ## License
 
-The module and the test tool are MIT licensed and may alternatively be used under GPL-2.0; see [LICENSE](LICENSE). The module declares `Dual MIT/GPL`, so loading it does not taint the kernel.
+Copyright (c) 2026 Damien Heiser. The module and the test tool are licensed under the GNU General Public License, version 2; see [LICENSE](LICENSE).

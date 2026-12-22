@@ -56,7 +56,7 @@ jobs:
       - name: Check module metadata
         run: |
           modinfo ./targetdm.ko
-          test "$(modinfo -F license ./targetdm.ko)" = "Dual MIT/GPL"
+          test "$(modinfo -F license ./targetdm.ko)" = "GPL"
           modinfo -F alias ./targetdm.ko | grep -q targetdm
 
       - name: Build through DKMS
