@@ -27,8 +27,8 @@ sudo insmod ./targetdm.ko
 For a persistent install from source, install DKMS and register the module sources:
 
 ```sh
-sudo install -Dm644 -t /usr/src/targetdm-1.4 targetdm.c Makefile dkms.conf
-sudo dkms install targetdm/1.4
+sudo install -Dm644 -t /usr/src/targetdm-1.5 targetdm.c Makefile dkms.conf
+sudo dkms install targetdm/1.5
 sudo modprobe targetdm
 ```
 
@@ -57,11 +57,7 @@ sudo modprobe -r targetdm
 
 ## Transport
 
-The driver binds to version 1 of the `targetdm` XDomain service. Separate DMA ring pairs carry SCSI commands and status, and data in both directions. New login negotiates 4096-byte frames when the peer advertises them. The legacy login uses 2048-byte frames. The driver starts with the largest transfer its data ring can hold, up to 8 MiB with 4096-byte frames or 4 MiB with 2048-byte frames. Before publishing the disk, it tests transfers above 1 MiB with a read. If the read fails, the driver drops the session and halves the transfer size, down to 1 MiB. Set a lower ceiling with `max_transfer_kib`.
-
-A writable disk uses commands of at most 1 MiB in both directions. Write payload goes out without end-to-end credits, and 1 MiB is the write size tested on hardware. The block layer has one size limit for reads and writes, so reads on a writable disk are 1 MiB commands as well. `max_write_kib` sets the limit, up to 8192. A disk attached with `writable=0` reads at the full transfer size.
-
-Check both `max_hw_sectors_kb` and `max_sectors_kb` under the block device's sysfs `queue/` directory when selecting a benchmark size.
+The driver binds to version 1 of the `targetdm` XDomain service. Separate DMA ring pairs carry SCSI commands and status, and data in both directions. New login negotiates 4096-byte frames when the peer advertises them. The legacy login uses 2048-byte frames. The driver starts with the largest transfer its data ring can hold, up to 8 MiB with 4096-byte frames or 4 MiB with 2048-byte frames. Before publishing the disk, it tests transfers above 1 MiB with a read. If the read fails, the driver drops the session and halves the transfer size, down to 1 MiB. Set a lower ceiling with `max_transfer_kib`. Check both `max_hw_sectors_kb` and `max_sectors_kb` under the block device's sysfs `queue/` directory when selecting a benchmark size.
 
 Login and path-allocation retries follow the recovery kext's five-second retry interval. A retry of the new login uses the original packet format. Each attempt has its own control ID so a late reply cannot be accepted as the response to a newer request.
 

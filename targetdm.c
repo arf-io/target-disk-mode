@@ -30,7 +30,6 @@ MODULE_PARM_DESC(bond, "Bond both lanes of a single-lane link");
 /* Receive descriptors for two full-size reads, so the second is always posted. */
 #define TDM_RX_RING_FRAMES (2 * TDM_DATA_RING_FRAMES)
 #define TDM_DEFAULT_TRANSFER_KIB 8192
-#define TDM_DEFAULT_WRITE_KIB 1024
 #define TDM_MAX_DATA_IRQ_US 128
 #define TDM_DEFAULT_DATA_IRQ_US 32
 #define TDM_QUEUE_DEPTH 8
@@ -45,10 +44,6 @@ MODULE_PARM_DESC(bond, "Bond both lanes of a single-lane link");
 static unsigned int max_transfer_kib = TDM_DEFAULT_TRANSFER_KIB;
 module_param(max_transfer_kib, uint, 0444);
 MODULE_PARM_DESC(max_transfer_kib, "Maximum KiB per SCSI command (4-8192)");
-
-static unsigned int max_write_kib = TDM_DEFAULT_WRITE_KIB;
-module_param(max_write_kib, uint, 0444);
-MODULE_PARM_DESC(max_write_kib, "Maximum KiB per SCSI command on a writable disk (4-8192)");
 
 static unsigned int data_irq_us = TDM_DEFAULT_DATA_IRQ_US;
 module_param(data_irq_us, uint, 0444);
@@ -1544,14 +1539,6 @@ static int negotiate_session(struct session *s)
 	int ret;
 
 	s->transfer_kib = max_transfer_kib;
-	/*
-	 * A write's payload goes out with no end-to-end credits, and writes
-	 * have been tested on hardware up to 1 MiB. The block layer has one
-	 * size limit for both directions, so a writable disk reads at that
-	 * size too.
-	 */
-	if (writable)
-		s->transfer_kib = min(s->transfer_kib, max_write_kib);
 	for (;;) {
 		ret = start_session(s, &s->sectors, &s->block_size);
 		if (ret)
@@ -1709,7 +1696,6 @@ static int tdm_probe(struct tb_service *svc)
 
 	if (max_transfer_kib < max_t(unsigned int, 4, PAGE_SIZE >> 10) ||
 	    max_transfer_kib > 8192 || data_irq_us > TDM_MAX_DATA_IRQ_US ||
-	    max_write_kib < max_t(unsigned int, 4, PAGE_SIZE >> 10) || max_write_kib > 8192 ||
 	    !read_depth || read_depth > TDM_QUEUE_DEPTH ||
 	    !write_depth || write_depth > TDM_QUEUE_DEPTH)
 		return -EINVAL;
