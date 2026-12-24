@@ -27,8 +27,8 @@ sudo insmod ./targetdm.ko
 For a persistent install from source, install DKMS and register the module sources:
 
 ```sh
-sudo install -Dm644 -t /usr/src/targetdm-1.5 targetdm.c Makefile dkms.conf
-sudo dkms install targetdm/1.5
+sudo install -Dm644 -t /usr/src/targetdm-1.6 targetdm.c Makefile dkms.conf
+sudo dkms install targetdm/1.6
 sudo modprobe targetdm
 ```
 
