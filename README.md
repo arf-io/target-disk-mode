@@ -103,7 +103,7 @@ The wire reference is `AppleThunderboltUTDM` 3.0.7 from Catalina 10.15.7 recover
 
 Version 1.3 was tested over Thunderbolt 5, Thunderbolt 4, and USB4, on Apple silicon and Intel Macs. The figures in this section are from versions up to 1.3, which sent one command at a time over one lane.
 
-The 1.5 code has run against one target, from a Titan Ridge host on Linux 7.3.7. The target is a Mac of protocol revision 2 that reports one 10 Gb/s lane in each direction. The build that ran is the one before the write limit, the 30-second timeout and recovery by default. It logged in with the new login and got 4096-byte frames without end-to-end flow control. The bond request timed out after ten seconds with `-110`, and the driver attached on one lane. `tests/live.py` read 24 ranges of 512 bytes to 8 MiB there, each with the same SHA-256 in one command as in several. Eight overlapped 8 MiB reads faulted, as described under Command pipeline, and passed one at a time.
+The 1.5 code has run against one target, from a Titan Ridge host on Linux 7.3.7. The target is a Mac of protocol revision 2 that reports one 10 Gb/s lane in each direction. The build that ran is the one before the write limit, the 30-second timeout and recovery by default. It logged in with the new login and got 4096-byte frames without end-to-end flow control. The bond request timed out after ten seconds with `-110`, and the driver attached on one lane. 24 ranges of 512 bytes to 8 MiB read there had the same SHA-256 in one command as in several. Eight overlapped 8 MiB reads faulted, as described under Command pipeline, and passed one at a time.
 
 Split writes, the 30-second timeout, recovery by default, a bonded link, the legacy login with its 2048-byte frames, and end-to-end flow control have not run against a target. `tests/offline.py` covers the control packets, the write split and the CDBs without one.
 
@@ -120,32 +120,6 @@ On the same 10 Gb/s link, 8 MiB reads reached 641 MB/s at queue depth 4. With th
 ```sh
 python3 tests/offline.py
 python3 tests/offline.py --build --kext /path/to/AppleThunderboltUTDM.kext/Contents
-```
-
-`tests/live.py` runs against every attached target, as root, and only reads unless told otherwise. It reports the loaded and the installed module, and checks the handshake and the link in the kernel log against sysfs. It then reads ranges from one block to the largest command at the start, middle and end of the disk with direct I/O, in one command and in several, and eight at a time against one at a time. The SHA-256 digests must match, and the driver must log nothing meanwhile, since it logs only when something goes wrong. It exits with status 3 if the target detaches, so a dropped link is not taken for bad data.
-
-```sh
-sudo python3 tests/live.py
-```
-
-The write test overwrites part of the target. Give it a disk or partition that holds nothing you need. It runs only when all of these hold:
-
-- `--write --scratch` names the disk or partition to write to.
-- `TDM_DESTRUCTIVE_WRITE` holds the target's Thunderbolt `unique_id`, which `tests/live.py` prints.
-- Nothing on the disk is mounted, held or used as swap.
-- It has a terminal, where it asks for the device path to be typed.
-- The loaded driver has `max_write_kib`.
-
-It saves the region to `--backup-dir` and prints the `dd` command that restores it. It writes a pattern in commands from one block to the largest request, below, at and above the write limit, and reads it back. It checks that the megabyte on either side is untouched, then restores the region and checks that too.
-
-```sh
-sudo TDM_DESTRUCTIVE_WRITE=<unique_id> python3 tests/live.py --write --scratch /dev/tdm-0-1.0p3 --length-mib 64
-```
-
-`tests/live_selftest.py` checks `tests/live.py` without a target. It feeds the handshake and fault checks the lines `targetdm.c` logs. As root it also runs the write test against a loop device over a file of its own, and compares the file with what the test reported.
-
-```sh
-sudo python3 tests/live_selftest.py
 ```
 
 ## Comparing builds
