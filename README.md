@@ -63,9 +63,11 @@ Login and path-allocation retries follow the recovery kext's five-second retry i
 
 ### Link width
 
-The Thunderbolt core bonds an XDomain link only with a peer that answers the USB4 inter-domain link state requests. With any other peer it switches lane 1 off, and the link runs at half its width. When the link comes up with one lane, the driver switches lane 1 back on and asks the lane adapters to bond before it opens a session. A bonded link carries both lanes, which is 20 Gb/s on 10 Gb/s lanes. Links that come up bonded stay as they are.
+The Thunderbolt core compares the UUIDs of the two hosts, and the one with the lower UUID sends the USB4 inter-domain request that starts a bond. With the higher UUID, Linux 7.3.7 waits for the target's request and accepts only the width codes 1 and 3. A MacBook Air sent code 2, so the core timed out, switched lane 1 off and left the link at half its width.
 
-The target's lane adapters decide whether the bond completes. If it has not completed after ten seconds, or the target does not log in on the bonded link, the driver returns the link to one lane and attaches there. It does not ask the same target again until the module is reloaded. Load with `bond=0` to skip the request.
+When the link comes up with one lane, the driver sends the request itself, whichever UUID is lower. It reads the target's link state, asks for both lanes at the speed the target reports, then switches lane 1 back on and bonds the lane adapters before it opens a session. Each answer is logged. If the target refuses, the driver still tries to bond from its own side. A bonded link carries both lanes, which is 20 Gb/s on 10 Gb/s lanes. Links that come up bonded stay as they are.
+
+The target's lane adapters decide whether the bond completes. If it has not completed after ten seconds, or the target does not log in on the bonded link, the driver returns the link to one lane and attaches there. It does not ask the same target again until the module is reloaded. A target that reports a single lane is not asked. Load with `bond=0` to skip all of this.
 
 Each attach logs the lane speed, the lane count in each direction, the frame size, the transfer size, the write size, and the command depths. The same link figures are in `rx_speed`, `rx_lanes`, `tx_speed` and `tx_lanes` under the XDomain's sysfs directory.
 
@@ -103,9 +105,9 @@ The wire reference is `AppleThunderboltUTDM` 3.0.7 from Catalina 10.15.7 recover
 
 Version 1.3 was tested over Thunderbolt 5, Thunderbolt 4, and USB4, on Apple silicon and Intel Macs. The figures in this section are from versions up to 1.3, which sent one command at a time over one lane.
 
-The 1.5 code has run against one target, from a Titan Ridge host on Linux 7.3.7. The target is a Mac of protocol revision 2 that reports one 10 Gb/s lane in each direction. The build that ran is the one before the write limit, the 30-second timeout and recovery by default. It logged in with the new login and got 4096-byte frames without end-to-end flow control. The bond request timed out after ten seconds with `-110`, and the driver attached on one lane. 24 ranges of 512 bytes to 8 MiB read there had the same SHA-256 in one command as in several. Eight overlapped 8 MiB reads faulted, as described under Command pipeline, and passed one at a time.
+The 1.5 code has run against one target, from a Titan Ridge host on Linux 7.3.7. The target is a Mac of protocol revision 2 that reports one 10 Gb/s lane in each direction. The build that ran is the one before the write limit, the 30-second timeout and recovery by default. It logged in with the new login and got 4096-byte frames without end-to-end flow control. That build widened only its own side of the link and sent no bond request. The bond timed out after ten seconds with `-110`, and the driver attached on one lane. 24 ranges of 512 bytes to 8 MiB read there had the same SHA-256 in one command as in several. Eight overlapped 8 MiB reads faulted, as described under Command pipeline, and passed one at a time.
 
-Split writes, the 30-second timeout, recovery by default, a bonded link, the legacy login with its 2048-byte frames, and end-to-end flow control have not run against a target. `tests/offline.py` covers the control packets, the write split and the CDBs without one.
+The bond request added in 1.6, split writes, the 30-second timeout, recovery by default, a bonded link, the legacy login with its 2048-byte frames, and end-to-end flow control have not run against a target. `tests/offline.py` covers the control and bond packets, the write split and the CDBs without one.
 
 On an x86-64 Linux 7.3.5 T2 host and a Mac reporting one 10 Gb/s lane per direction, the driver matched 384 concurrent direct reads against SHA-256 checksums from the previous 4 KiB driver. Tests covered request sizes from 512 bytes to 1 MiB. The updated driver also wrote and fsynced a 64 MiB plus 512-byte file to the target's EFI volume. The file matched its checksum after unmount and reattach, and was removed.
 
@@ -115,7 +117,7 @@ On the same 10 Gb/s link, 8 MiB reads reached 641 MB/s at queue depth 4. With th
 
 ## Tests
 
-`tests/offline.py` needs no target. It checks the values in `targetdm.c` that Apple's initiator fixes. It also cuts the driver's control packet, write size and CDB functions out of `targetdm.c` and runs them in userspace against `tests/unit.c`. Given a copy of the kext, it checks the instructions those values were read from. `--build` compiles the module for the running kernel.
+`tests/offline.py` needs no target. It checks the values in `targetdm.c` that Apple's initiator fixes. It also cuts the driver's control packet, bond, write size and CDB functions out of `targetdm.c` and runs them in userspace against `tests/unit.c`. Given a copy of the kext, it checks the instructions those values were read from. `--build` compiles the module for the running kernel.
 
 ```sh
 python3 tests/offline.py

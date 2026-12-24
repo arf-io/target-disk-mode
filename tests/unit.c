@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Userspace tests of the driver's own control packet, write size and CDB
+ * Userspace tests of the driver's own control packet, bond, write size and CDB
  * code. tests/offline.py cuts those functions out of targetdm.c into
  * extracted.h; nothing here is a copy of them. Only split_piece() mirrors two
  * lines of tdm_request(), and offline.py checks those lines are still there.
@@ -66,10 +66,43 @@ static size_t sent_bytes;
 static int sent_type, reply_type, transport_error;
 static const void *reply_template;
 
+/* The bond tests script a run of answers and keep every request. */
+struct step { int error; const void *reply; };
+static const struct step *steps;
+static unsigned int step_count, requests, sleeps, widened, narrowed;
+static u8 log_sent[16][64];
+static size_t log_bytes[16];
+static int widen_result;
+
+static void msleep(unsigned int ms) { (void)ms; sleeps++; }
+
+static int tb_xdomain_lane_bonding_enable(struct tb_xdomain *xd)
+{
+	(void)xd;
+	widened++;
+	return widen_result;
+}
+
+static void tb_xdomain_lane_bonding_disable(struct tb_xdomain *xd) { (void)xd; narrowed++; }
+
 static int tb_xdomain_request(struct tb_xdomain *xd, const void *request, size_t bytes,
 			      int type, void *reply, size_t reply_bytes, int rtype, int ms)
 {
 	(void)xd; (void)ms;
+	if (steps) {
+		const struct step *step = &steps[requests < step_count ? requests : step_count - 1];
+
+		if (requests < 16) {
+			memcpy(log_sent[requests], request, bytes);
+			log_bytes[requests] = bytes;
+		}
+		requests++;
+		sent_type = type;
+		reply_type = rtype;
+		if (!step->error)
+			memcpy(reply, step->reply, reply_bytes);
+		return step->error;
+	}
 	memcpy(sent, request, bytes);
 	sent_bytes = bytes;
 	sent_type = type;
@@ -185,6 +218,112 @@ static void test_replies(void)
 	transport_error = -ETIMEDOUT;
 	CHECK(ask(TDM_NEW_LOGIN, 1, 8, &r, &q) == -ETIMEDOUT);
 	transport_error = 0;
+}
+
+static struct link_message link_reply(u32 op, u32 status, u8 target_width)
+{
+	struct link_message r = { .protocol = link_uuid, .op = op, .status = status };
+
+	if (op == LINK_STATUS_REPLY) {
+		r.supported_width = 3;
+		r.target_width = target_width;
+		r.supported_speed = 8;
+		r.target_speed = 8;
+	}
+	return r;
+}
+
+static int bond_with(const struct step *script, unsigned int count, int result)
+{
+	int ret;
+
+	steps = script;
+	step_count = count;
+	requests = sleeps = widened = narrowed = 0;
+	memset(log_sent, 0xee, sizeof(log_sent));
+	widen_result = result;
+	ret = bond_link(&svc);
+	steps = NULL;
+	return ret;
+}
+
+#define BOND(result, ...) ({ \
+	const struct step script[] = { __VA_ARGS__ }; \
+	bond_with(script, sizeof(script) / sizeof(*script), result); })
+
+/* tb_xdp_fill_header() and struct tb_xdp_link_state_change of Linux 7.3.7, as bytes. */
+static void test_bond_packets(void)
+{
+	static const u8 protocol[16] = { 0xb6, 0x38, 0xd7, 0x0e, 0x42, 0xff, 0x40, 0xbb,
+					 0x97, 0xc2, 0x90, 0xe2, 0xc0, 0xb2, 0xff, 0x07 };
+	struct link_message single = link_reply(LINK_STATUS_REPLY, 0, 1);
+	struct link_message dual = link_reply(LINK_STATUS_REPLY, 0, 3);
+	struct link_message taken = link_reply(LINK_CHANGE_REPLY, 0, 0);
+	u32 word[9];
+
+	CHECK(sizeof(struct link_message) == 40 && offsetof(struct link_message, status) == 32);
+	CHECK(offsetof(struct link_message, supported_width) == 36 &&
+	      offsetof(struct link_message, target_width) == 37 &&
+	      offsetof(struct link_message, supported_speed) == 38 &&
+	      offsetof(struct link_message, target_speed) == 39);
+
+	CHECK(BOND(0, { 0, &single }, { 0, &taken }, { 0, &dual }) == 0);
+	CHECK(requests == 3 && widened == 1 && !narrowed && !sleeps);
+	CHECK(sent_type == TB_CFG_PKG_XDOMAIN_REQ && reply_type == TB_CFG_PKG_XDOMAIN_RESP);
+
+	memcpy(word, log_sent[0], sizeof(word));
+	CHECK(log_bytes[0] == 32 && word[0] == 1 && word[1] == 3 && word[2] == 5 && word[7] == 15);
+	CHECK(!memcmp(log_sent[0] + 12, protocol, 16));
+	memcpy(word, log_sent[1], sizeof(word));
+	CHECK(log_bytes[1] == 36 && word[0] == 1 && word[1] == 3 && word[2] == 6 && word[7] == 17);
+	CHECK(!memcmp(log_sent[1] + 12, protocol, 16));
+	/* Both lanes, the speed the target reported, reserved bytes clear. */
+	CHECK(word[8] == 0x0803);
+	memcpy(word, log_sent[2], sizeof(word));
+	CHECK(log_bytes[2] == 32 && word[2] == 5 && word[7] == 15);
+}
+
+static void test_bond_answers(void)
+{
+	struct link_message single = link_reply(LINK_STATUS_REPLY, 0, 1);
+	struct link_message dual = link_reply(LINK_STATUS_REPLY, 0, 3);
+	struct link_message taken = link_reply(LINK_CHANGE_REPLY, 0, 0);
+	struct link_message failed = link_reply(LINK_CHANGE_REPLY, 1, 0);
+	struct link_message busy = link_reply(LINK_ERROR, TDM_LINK_NOT_READY, 0);
+	struct link_message unsupported = link_reply(LINK_ERROR, TDM_LINK_NOT_SUPPORTED, 0);
+	struct link_message other = link_reply(6, 0, 0); /* PROPERTIES_CHANGED_RESPONSE */
+	struct link_message narrow = single;
+	u32 word;
+
+	/* Not ready, a lost reply and the core's own reply are asked again, with a new number. */
+	CHECK(BOND(0, { 0, &single }, { 0, &busy }, { -ETIMEDOUT, NULL }, { 0, &other },
+		   { 0, &taken }, { 0, &dual }) == 0);
+	CHECK(requests == 6 && sleeps == 3 && widened == 1);
+	memcpy(&word, log_sent[4] + 8, sizeof(word));
+	CHECK(word == (6 | 3U << 27));
+
+	/* A target that stays busy is given up on, and this side still tries. */
+	CHECK(BOND(-ETIMEDOUT, { 0, &single }, { 0, &busy }) == -ETIMEDOUT);
+	CHECK(requests == 1 + TDM_LINK_TRIES && widened == 1 && narrowed == 1);
+
+	/* One that refuses is not asked twice. */
+	CHECK(BOND(0, { 0, &single }, { 0, &unsupported }) == 0);
+	CHECK(requests == 2 && !sleeps && widened == 1);
+	CHECK(BOND(0, { 0, &single }, { 0, &failed }) == 0);
+	CHECK(requests == 2 && widened == 1);
+	CHECK(BOND(0, { 0, &unsupported }) == 0);
+	CHECK(requests == 1 && widened == 1);
+	CHECK(BOND(0, { -EIO, NULL }) == 0);
+	CHECK(requests == 1 && widened == 1);
+
+	/* A target with one lane is left alone. */
+	narrow.supported_width = 1;
+	CHECK(BOND(0, { 0, &narrow }) == -ENODEV);
+	CHECK(requests == 1 && !widened && !narrowed);
+
+	/* Lane 1 goes back off when the bond does not complete. */
+	CHECK(BOND(-ETIMEDOUT, { 0, &single }, { 0, &taken }, { 0, &dual }) == -ETIMEDOUT);
+	CHECK(widened == 1 && narrowed == 1);
 }
 
 static struct session shape(u32 frame, u32 block, u32 transfer_kib)
@@ -358,6 +497,8 @@ int main(void)
 	static const struct { const char *name; void (*run)(void); } tests[] = {
 		{ "control requests match Apple's packets", test_requests },
 		{ "control replies are validated", test_replies },
+		{ "bond requests match the kernel's packets", test_bond_packets },
+		{ "bond answers are handled", test_bond_answers },
 		{ "write commands are capped", test_write_frames },
 		{ "split writes cover the request in whole blocks", test_split },
 		{ "CDBs name the piece sent", test_cdb },

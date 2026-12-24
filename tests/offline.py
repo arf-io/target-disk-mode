@@ -6,7 +6,7 @@ Three parts, each of which can fail the run:
 
   contract  the values in targetdm.c that Apple's AppleThunderboltUTDM 3.0.7
             fixes, and, with --kext, the instructions in that kext they come from
-  unit      the driver's own control packet, write size and CDB functions,
+  unit      the driver's own control packet, bond, write size and CDB functions,
             cut out of targetdm.c and run in userspace (tests/unit.c)
   build     with --build, the module against the running kernel with -Werror
 
@@ -159,7 +159,10 @@ def extract(source):
     parts.append(cut(source, r"^enum tdm_op \{", r"^\};"))
     parts.append(cut(source, r"^struct tdm_control \{", r"^\};"))
     parts.append(cut(source, r"^static const uuid_t utdm_uuid", r";$"))
-    for function in ("exchange", "build_cdb", "write_frames"):
+    parts.append(cut(source, r"^enum link_op \{", r"^\};"))
+    parts.append(cut(source, r"^struct link_message \{", r"^\};"))
+    parts.append(cut(source, r"^static const uuid_t link_uuid", r";$"))
+    for function in ("link_exchange", "request_bond", "bond_link", "exchange", "build_cdb", "write_frames"):
         parts.append(cut(source, rf"^static [a-z_ ]+\b{function}\(", r"^\}"))
     return "\n".join(parts)
 

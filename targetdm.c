@@ -47,6 +47,11 @@ MODULE_PARM_DESC(bond, "Bond both lanes of a single-lane link");
 #define TDM_CAP_FRAME_4K BIT(1)
 #define TDM_INITIATOR_CAPS (TDM_CAP_NO_E2E | TDM_CAP_FRAME_4K)
 #define TDM_FRAME_2K 2048
+#define TDM_LINK_DUAL 3 /* Lane adapter target width, both lanes. */
+#define TDM_LINK_TRIES 5
+#define TDM_LINK_RETRY_MS 100
+#define TDM_LINK_NOT_SUPPORTED 3
+#define TDM_LINK_NOT_READY 4
 
 static unsigned int max_transfer_kib = TDM_DEFAULT_TRANSFER_KIB;
 module_param(max_transfer_kib, uint, 0444);
@@ -89,6 +94,114 @@ struct tdm_control {
 
 static const uuid_t utdm_uuid = UUID_INIT(0xf046c552, 0x45bc, 0xdf11,
 		0x85, 0x1a, 0x08, 0x00, 0x20, 0x0c, 0x9a, 0x66);
+
+/*
+ * The USB4 inter-domain link state messages. The layout and the numbers are
+ * those of drivers/thunderbolt/tb_msgs.h, which modules cannot include.
+ */
+enum link_op {
+	LINK_ERROR = 7, LINK_STATUS = 15, LINK_STATUS_REPLY = 16,
+	LINK_CHANGE = 17, LINK_CHANGE_REPLY = 18,
+};
+
+struct link_message {
+	u32 route_hi, route_lo, length;
+	uuid_t protocol;
+	u32 op;
+	union {
+		u32 status; /* In a reply. In an error, its code. */
+		struct {
+			u8 width, speed, reserved[2];
+		} change;
+	};
+	/* Only in a status reply. */
+	u8 supported_width, target_width, supported_speed, target_speed;
+};
+
+static const uuid_t link_uuid = UUID_INIT(0xb638d70e, 0x42ff, 0x40bb,
+		0x97, 0xc2, 0x90, 0xe2, 0xc0, 0xb2, 0xff, 0x07);
+
+/* Send one link state request. The speed is only used by LINK_CHANGE. */
+static int link_exchange(struct tb_service *svc, u32 op, u8 speed,
+			 struct link_message *reply)
+{
+	struct tb_xdomain *xd = tb_service_parent(svc);
+	struct link_message req = {
+		.route_hi = upper_32_bits(xd->route), .route_lo = lower_32_bits(xd->route),
+		.protocol = link_uuid, .op = op,
+	};
+	size_t bytes = offsetof(struct link_message, status);
+	unsigned int try;
+	int ret = -EIO;
+
+	if (op == LINK_CHANGE) {
+		req.change.width = TDM_LINK_DUAL;
+		req.change.speed = speed;
+		bytes += sizeof(req.change);
+	}
+	for (try = 0; try < TDM_LINK_TRIES; try++) {
+		if (try)
+			msleep(TDM_LINK_RETRY_MS);
+		/* The sequence number is two bits wide. */
+		req.length = (bytes / 4 - 3) | (try & 3) << 27;
+		memset(reply, 0, sizeof(*reply));
+		ret = tb_xdomain_request(xd, &req, bytes, TB_CFG_PKG_XDOMAIN_REQ, reply,
+					 sizeof(*reply), TB_CFG_PKG_XDOMAIN_RESP, 1000);
+		if (ret == -ETIMEDOUT)
+			continue;
+		if (ret)
+			return ret;
+		if (reply->op == op + 1)
+			return reply->status ? -EREMOTEIO : 0;
+		/*
+		 * The core shares this protocol and matches replies by route
+		 * alone, so the reply can belong to a request of its own.
+		 */
+		ret = -EAGAIN;
+		if (reply->op != LINK_ERROR || reply->status == TDM_LINK_NOT_READY)
+			continue;
+		return reply->status == TDM_LINK_NOT_SUPPORTED ? -EOPNOTSUPP : -EIO;
+	}
+	return ret;
+}
+
+/*
+ * Ask the target to set both of its lane adapters to dual width, which they
+ * need before a bond started from this side can complete. The core sends this
+ * request only from the host with the lower UUID. With the higher one it waits
+ * for the target's request, and passes over one with width code 2, which a
+ * MacBook Air was seen to send. So ask here, whichever UUID is lower.
+ */
+static int request_bond(struct tb_service *svc)
+{
+	struct link_message reply;
+	int ret;
+
+	ret = link_exchange(svc, LINK_STATUS, 0, &reply);
+	if (ret) {
+		dev_info(&svc->dev, "target did not report its link state: %d\n", ret);
+		return ret;
+	}
+	dev_info(&svc->dev, "target link width %#x of %#x, speed %#x of %#x\n",
+		 reply.target_width, reply.supported_width,
+		 reply.target_speed, reply.supported_speed);
+	if (!(reply.supported_width & 2))
+		return -ENODEV;
+
+	/* Its speed stays as it is. */
+	ret = link_exchange(svc, LINK_CHANGE, reply.target_speed, &reply);
+	if (ret) {
+		dev_info(&svc->dev, "target refused the bond request: %d\n", ret);
+		return ret;
+	}
+	ret = link_exchange(svc, LINK_STATUS, 0, &reply);
+	if (ret)
+		dev_info(&svc->dev, "target took the bond request, then no link state: %d\n", ret);
+	else
+		dev_info(&svc->dev, "target took the bond request, link width now %#x\n",
+			 reply.target_width);
+	return 0;
+}
 
 static int exchange(struct tb_service *svc, u32 id, u32 op, u32 hop,
 		    struct tdm_control *reply)
@@ -1653,10 +1766,27 @@ static void bond_set_declined(const uuid_t *target, bool declined)
 }
 
 /*
- * The Thunderbolt core bonds an XDomain link only when the peer answers the
- * USB4 inter-domain link state requests. With any other peer it switches
- * lane 1 off and the link stays at half its width. Bring lane 1 back and ask
- * the lane adapters to bond. The target's adapters decide whether they do.
+ * Ask the target to widen its side of the link, then widen this side and wait
+ * for the lanes to bond. A target that refuses the request may still bond, so
+ * only one with a single lane is not tried. Puts lane 1 back off on failure.
+ */
+static int bond_link(struct tb_service *svc)
+{
+	struct tb_xdomain *xd = tb_service_parent(svc);
+	int ret;
+
+	ret = request_bond(svc);
+	if (ret == -ENODEV)
+		return ret;
+	ret = tb_xdomain_lane_bonding_enable(xd);
+	if (ret)
+		tb_xdomain_lane_bonding_disable(xd);
+	return ret;
+}
+
+/*
+ * The Thunderbolt core switches lane 1 off when its own handshake did not bond
+ * the link, which leaves it at half its width. Bond it here instead.
  */
 static void bond_lanes(struct session *s)
 {
@@ -1671,9 +1801,8 @@ static void bond_lanes(struct session *s)
 	}
 	/* Recorded first, in case the attempt takes the link down with it. */
 	bond_set_declined(xd->remote_uuid, true);
-	ret = tb_xdomain_lane_bonding_enable(xd);
+	ret = bond_link(s->svc);
 	if (ret) {
-		tb_xdomain_lane_bonding_disable(xd);
 		dev_info(&s->svc->dev, "target did not bond lanes: %d\n", ret);
 		return;
 	}
@@ -1736,8 +1865,8 @@ static void reconnect_session(struct work_struct *work)
 		return;
 
 	/* Bond again in case the link retrained while the host slept. */
-	if (s->bonded && !READ_ONCE(xd->is_unplugged) && tb_xdomain_lane_bonding_enable(xd))
-		tb_xdomain_lane_bonding_disable(xd);
+	if (s->bonded && !READ_ONCE(xd->is_unplugged))
+		bond_link(s->svc);
 	ret = start_session(s, &sectors, &block_size);
 	if (!ret && (sectors != s->sectors || block_size != s->block_size ||
 		     frame_size != s->frame_size || max_frames != s->max_frames))
