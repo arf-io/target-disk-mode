@@ -38,7 +38,6 @@ import time
 
 MIB = 1 << 20
 MODULE = Path("/sys/module/targetdm")
-FAULT = re.compile(r"timed out|fault|failed|CRC|overrun|retrying at|did not log in|error", re.I)
 CONTROL = re.compile(r"control (\d+) -> (\d+), id (\d+), length (0x[0-9a-f]+), args (\d+) (\d+) (\d+)")
 LINK = re.compile(r"(\d+) Gb/s lanes, (\d) out and (\d) in, (\d+)-byte frames( with E2E flow control)?, "
                   r"(\d+) KiB per command(?:, (\d+) KiB per write)?, depth (\d+) read (\d+) write")
@@ -120,6 +119,22 @@ class Target:
         return None
 
 
+def latest_probe(lines):
+    """The driver's lines from its last probe.
+
+    Reloading the module probes again without a new host line. Each probe numbers its
+    control requests from 1 and logs what became of lane bonding just before.
+    """
+    first = [i for i, line in enumerate(lines)
+             if (m := CONTROL.search(line)) and m.group(3) == "1"]
+    if not first:
+        return lines
+    start = first[-1]
+    while start and "bond" in lines[start - 1]:
+        start -= 1
+    return lines[start:]
+
+
 def targets(device):
     found = [Target(block) for block in sorted(Path("/sys/block").glob("tdm-*"))]
     if device:
@@ -162,13 +177,15 @@ def stage_negotiation(report, target, params):
     starts = [i for i, line in enumerate(log) if host in line]
     if not report.check(bool(starts), "this attach is still in the kernel log"):
         return
-    attach = [line.split(tag, 1)[1] for line in log[starts[-1]:] if tag in line]
+    attach = latest_probe([line.split(tag, 1)[1] for line in log[starts[-1]:] if tag in line])
     controls = [tuple(int(v, 0) for v in m.groups()) for m in map(CONTROL.search, attach) if m]
     links = [m for m in map(LINK.search, attach) if m]
     for line in attach:
         print(f"  log    {line}")
-    if any(FAULT.search(line) for line in attach):
-        report.note("this attach has faulted already; the depths below are those it started with")
+    reported = [i for i, line in enumerate(attach) if LINK.search(line)]
+    if reported and attach[reported[-1] + 1:]:
+        report.note("the driver has logged since it attached, so this session has had a fault; "
+                    "the depths below are those it started with")
 
     logins = [c for c in controls if c[0] in (0, 10) and c[1] in (1, 11)]
     if not report.check(bool(logins) and bool(links), "a login and a link report were logged"):
@@ -441,12 +458,13 @@ def stage_write(report, target, args, params):
 
 
 def faults(report, target, mark, stage):
+    """The driver logs nothing while I/O goes well, so any line from it counts."""
     lines = [line for line in log_since(mark)
-             if f"targetdm {target.service.name}:" in line and FAULT.search(line)
+             if f"targetdm {target.service.name}:" in line
              or f"thunderbolt {target.xdomain.name}: host disconnected" in line]
     for line in lines:
         print(f"  log    {line}")
-    report.check(not lines, f"no fault, timeout or disconnect in the kernel log during {stage}")
+    report.check(not lines, f"the driver logged nothing and the link stayed up during {stage}")
 
 
 def main():

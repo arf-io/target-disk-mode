@@ -122,7 +122,7 @@ python3 tests/offline.py
 python3 tests/offline.py --build --kext /path/to/AppleThunderboltUTDM.kext/Contents
 ```
 
-`tests/live.py` runs against every attached target, as root, and only reads unless told otherwise. It reports the loaded and the installed module, and checks the handshake and the link in the kernel log against sysfs. It then reads ranges from one block to the largest command at the start, middle and end of the disk with direct I/O, in one command and in several, and eight at a time against one at a time. The SHA-256 digests must match, and the kernel log must show no fault, timeout or disconnect. It exits with status 3 if the target detaches, so a dropped link is not taken for bad data.
+`tests/live.py` runs against every attached target, as root, and only reads unless told otherwise. It reports the loaded and the installed module, and checks the handshake and the link in the kernel log against sysfs. It then reads ranges from one block to the largest command at the start, middle and end of the disk with direct I/O, in one command and in several, and eight at a time against one at a time. The SHA-256 digests must match, and the driver must log nothing meanwhile, since it logs only when something goes wrong. It exits with status 3 if the target detaches, so a dropped link is not taken for bad data.
 
 ```sh
 sudo python3 tests/live.py
@@ -140,6 +140,12 @@ It saves the region to `--backup-dir` and prints the `dd` command that restores 
 
 ```sh
 sudo TDM_DESTRUCTIVE_WRITE=<unique_id> python3 tests/live.py --write --scratch /dev/tdm-0-1.0p3 --length-mib 64
+```
+
+`tests/live_selftest.py` checks `tests/live.py` without a target. It feeds the handshake and fault checks the lines `targetdm.c` logs. As root it also runs the write test against a loop device over a file of its own, and compares the file with what the test reported.
+
+```sh
+sudo python3 tests/live_selftest.py
 ```
 
 ## Comparing builds
