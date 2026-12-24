@@ -97,17 +97,50 @@ The target has 30 seconds to finish a command, the time Apple's driver sets for 
 
 System suspend flushes writable targets and drains block I/O before logging out. On resume, the driver bonds the link again if it had bonded it, and negotiates the paths again. It reopens the existing block queue only if the target still reports the same geometry and transfer limits.
 
-The wire reference is `AppleThunderboltUTDM` 3.0.7 from Catalina 10.15.7 recovery. The original implementation used build 19H15. The queued transport was cross-checked against build 19H2, whose kext executable has SHA-256 `1f3912a19cd217f3a755b62193f1f79975f8b789c498f873408fc3f2de7b8c99`. The Linux module builds without the Apple executable. The driver in macOS 27.2 has the same version number, the same 1 MiB command size and a 30-second read and write timeout.
+The wire reference is `AppleThunderboltUTDM` 3.0.7 from Catalina 10.15.7 recovery. The original implementation used build 19H15. The queued transport was cross-checked against build 19H2, whose kext executable has SHA-256 `1f3912a19cd217f3a755b62193f1f79975f8b789c498f873408fc3f2de7b8c99`. The single SCSI command object and the values `tests/offline.py --kext` checks were read from a 3.0.7 executable with SHA-256 `d1a3fa05085199c22b12f945050856b84dede6505c067e3208fe9f6296d4cba8`. The Linux module builds without the Apple executable. The driver in macOS 27.2 has the same version number, the same 1 MiB command size and a 30-second read and write timeout.
 
 ## Hardware verification
 
-Version 1.3 was tested over Thunderbolt 5, Thunderbolt 4, and USB4, on Apple silicon and Intel Macs. The figures in this section are from versions up to 1.3, which sent one command at a time over one lane. Lane bonding, pipelined reads, split writes, the 30-second timeout and recovery by default have not run against a target. They are covered by the build and by a simulation of the command pipeline.
+Version 1.3 was tested over Thunderbolt 5, Thunderbolt 4, and USB4, on Apple silicon and Intel Macs. The figures in this section are from versions up to 1.3, which sent one command at a time over one lane.
+
+The 1.5 code has run against one target, from a Titan Ridge host on Linux 7.3.7. The target is a Mac of protocol revision 2 that reports one 10 Gb/s lane in each direction. The build that ran is the one before the write limit, the 30-second timeout and recovery by default. It logged in with the new login and got 4096-byte frames without end-to-end flow control. The bond request timed out after ten seconds with `-110`, and the driver attached on one lane. `tests/live.py` read 24 ranges of 512 bytes to 8 MiB there, each with the same SHA-256 in one command as in several. Eight overlapped 8 MiB reads faulted, as described under Command pipeline, and passed one at a time.
+
+Split writes, the 30-second timeout, recovery by default, a bonded link, the legacy login with its 2048-byte frames, and end-to-end flow control have not run against a target. `tests/offline.py` covers the control packets, the write split and the CDBs without one.
 
 On an x86-64 Linux 7.3.5 T2 host and a Mac reporting one 10 Gb/s lane per direction, the driver matched 384 concurrent direct reads against SHA-256 checksums from the previous 4 KiB driver. Tests covered request sizes from 512 bytes to 1 MiB. The updated driver also wrote and fsynced a 64 MiB plus 512-byte file to the target's EFI volume. The file matched its checksum after unmount and reattach, and was removed.
 
 The previous driver read at 8.9 MB/s in a 64 MiB direct-read test. With the installed DKMS module, three 1 GiB `fio` direct-read runs using 1 MiB I/O reached 510 MB/s at queue depth 1 and 534 MB/s at queue depths 4 and 8.
 
 On the same 10 Gb/s link, 8 MiB reads reached 641 MB/s at queue depth 4. With the 32 µs interrupt moderation interval, a 1 GiB run achieved 636 MB/s and generated about 48,000 controller interrupts, down from 262,000 with moderation disabled. All 224 concurrent baseline checksum comparisons matched.
+
+## Tests
+
+`tests/offline.py` needs no target. It checks the values in `targetdm.c` that Apple's initiator fixes. It also cuts the driver's control packet, write size and CDB functions out of `targetdm.c` and runs them in userspace against `tests/unit.c`. Given a copy of the kext, it checks the instructions those values were read from. `--build` compiles the module for the running kernel.
+
+```sh
+python3 tests/offline.py
+python3 tests/offline.py --build --kext /path/to/AppleThunderboltUTDM.kext/Contents
+```
+
+`tests/live.py` runs against every attached target, as root, and only reads unless told otherwise. It reports the loaded and the installed module, and checks the handshake and the link in the kernel log against sysfs. It then reads ranges from one block to the largest command at the start, middle and end of the disk with direct I/O, in one command and in several, and eight at a time against one at a time. The SHA-256 digests must match, and the kernel log must show no fault, timeout or disconnect. It exits with status 3 if the target detaches, so a dropped link is not taken for bad data.
+
+```sh
+sudo python3 tests/live.py
+```
+
+The write test overwrites part of the target. Give it a disk or partition that holds nothing you need. It runs only when all of these hold:
+
+- `--write --scratch` names the disk or partition to write to.
+- `TDM_DESTRUCTIVE_WRITE` holds the target's Thunderbolt `unique_id`, which `tests/live.py` prints.
+- Nothing on the disk is mounted, held or used as swap.
+- It has a terminal, where it asks for the device path to be typed.
+- The loaded driver has `max_write_kib`.
+
+It saves the region to `--backup-dir` and prints the `dd` command that restores it. It writes a pattern in commands from one block to the largest request, below, at and above the write limit, and reads it back. It checks that the megabyte on either side is untouched, then restores the region and checks that too.
+
+```sh
+sudo TDM_DESTRUCTIVE_WRITE=<unique_id> python3 tests/live.py --write --scratch /dev/tdm-0-1.0p3 --length-mib 64
+```
 
 ## Comparing builds
 
