@@ -60,9 +60,14 @@ static unsigned int data_irq_us = TDM_DEFAULT_DATA_IRQ_US;
 module_param(data_irq_us, uint, 0444);
 MODULE_PARM_DESC(data_irq_us, "Data ring interrupt moderation interval in us (0-128)");
 
-static unsigned int read_depth = TDM_QUEUE_DEPTH;
+/*
+ * Apple's initiator has one SCSI command object, so a target is only known to
+ * take one command at a time. A target of protocol revision 2 finished
+ * overlapped reads out of the order they were sent.
+ */
+static unsigned int read_depth = 1;
 module_param(read_depth, uint, 0444);
-MODULE_PARM_DESC(read_depth, "Read commands in flight on the target (1-8)");
+MODULE_PARM_DESC(read_depth, "Read commands in flight on the target (1-8), above 1 pipelines them");
 
 static unsigned int write_depth = 1;
 module_param(write_depth, uint, 0444);
