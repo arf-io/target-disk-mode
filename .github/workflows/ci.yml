@@ -30,6 +30,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential dkms bc bison flex libelf-dev libssl-dev xz-utils kmod
 
+      - name: Check the contract and run the unit tests
+        run: python3 tests/offline.py
+
       - name: Prepare the kernel tree
         run: |
           curl -fsSL -o "$RUNNER_TEMP/linux.tar.xz" "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-${KERNEL_VERSION}.tar.xz"
